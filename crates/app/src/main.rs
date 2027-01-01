@@ -13,6 +13,7 @@ use twiliun_core::install::{self, Plan};
 use twiliun_core::instances::{self, Instance};
 use twiliun_core::launch::{self, GameEvent, Launch};
 use twiliun_core::loader::{self, Kind, Loader};
+use twiliun_core::pack;
 use twiliun_core::versions::{self, Version};
 
 fn main() -> iced::Result {
@@ -81,6 +82,9 @@ enum Install {
     InstallingLoader {
         _task: task::Handle,
     },
+    Syncing {
+        _task: task::Handle,
+    },
     Running,
     Finished(String),
     Failed(String),
@@ -128,6 +132,8 @@ enum Message {
     MemoryPicked(Memory),
     InstancePicked(String),
     NewInstance,
+    AddTwiliscence,
+    PackSynced(Result<Instance, String>),
     NameChanged(String),
     CreateInstance,
     LoaderPicked(LoaderChoice),
@@ -327,22 +333,38 @@ impl App {
             }
             Message::Play => {
                 if let Some(instance) = self.selected_instance().cloned() {
-                    let Some(version) = self.find_version(&instance.version) else {
-                        self.install =
-                            Install::Failed(format!("版本清單裡沒有 {}", instance.version));
-                        return Task::none();
-                    };
-                    match prepare(version, &instance) {
-                        Ok(task) => {
-                            let (task, handle) = task.abortable();
-                            self.install = Install::Preparing {
-                                _task: handle.abort_on_drop(),
-                            };
-                            self.playing = Some(instance);
-                            return task;
+                    if instance.twiliscence {
+                        return self.sync_pack(instance);
+                    }
+                    return self.prepare_instance(instance);
+                }
+            }
+            Message::PackSynced(result) => {
+                // 取消後才到的結果忽略
+                if matches!(self.install, Install::Syncing { .. }) {
+                    match result {
+                        Ok(instance) => {
+                            self.reload();
+                            return self.prepare_instance(instance);
                         }
                         Err(error) => self.install = Install::Failed(error),
                     }
+                }
+            }
+            Message::AddTwiliscence => {
+                // 版本在第一次啟動時由設定檔決定
+                let created = install::data_dir().and_then(|dir| {
+                    let mut instance = instances::create(&dir, "Twiliscence", "1.21.4", None)?;
+                    instance.twiliscence = true;
+                    instances::save(&dir, &instance)?;
+                    Ok(instance)
+                });
+                match created {
+                    Ok(instance) => {
+                        self.instance = Some(instance.id);
+                        self.reload();
+                    }
+                    Err(error) => self.notice = Some(error),
                 }
             }
             Message::Planned(Ok(plan)) => match install::client() {
@@ -568,6 +590,45 @@ impl App {
         }
     }
 
+    fn sync_pack(&mut self, instance: Instance) -> Task<Message> {
+        let started = install::client().and_then(|client| Ok((client, install::data_dir()?)));
+        match started {
+            Ok((client, dir)) => {
+                let sync = pack::sync(client, dir, instance);
+                let (task, handle) = Task::perform(sync, Message::PackSynced).abortable();
+                self.install = Install::Syncing {
+                    _task: handle.abort_on_drop(),
+                };
+                task
+            }
+            Err(error) => {
+                self.install = Install::Failed(error);
+                Task::none()
+            }
+        }
+    }
+
+    fn prepare_instance(&mut self, instance: Instance) -> Task<Message> {
+        let Some(version) = self.find_version(&instance.version) else {
+            self.install = Install::Failed(format!("版本清單裡沒有 {}", instance.version));
+            return Task::none();
+        };
+        match prepare(version, &instance) {
+            Ok(task) => {
+                let (task, handle) = task.abortable();
+                self.install = Install::Preparing {
+                    _task: handle.abort_on_drop(),
+                };
+                self.playing = Some(instance);
+                task
+            }
+            Err(error) => {
+                self.install = Install::Failed(error);
+                Task::none()
+            }
+        }
+    }
+
     fn start_game(&mut self, launch: &Launch) -> Task<Message> {
         let Login::SignedIn(account) = &self.login else {
             self.install = Install::Failed("下載完成，請登入後再啟動".to_owned());
@@ -577,7 +638,11 @@ impl App {
             .playing
             .as_ref()
             .map_or(instances::DEFAULT_MEMORY_GB, |i| i.memory_gb);
-        match launch::spawn(launch, account, memory) {
+        let mut launch = launch.clone();
+        if let Some(server) = self.playing.as_ref().and_then(|i| i.server.as_deref()) {
+            launch.join_server(server);
+        }
+        match launch::spawn(&launch, account, memory) {
             Ok(child) => {
                 self.install = Install::Running;
                 self.log.clear();
@@ -617,6 +682,13 @@ impl App {
             }
             Install::InstallingLoader { .. } => row![
                 text("正在安裝模組載入器，第一次需要幾分鐘").width(Length::Fill),
+                cancel()
+            ]
+            .spacing(12)
+            .align_y(Center)
+            .into(),
+            Install::Syncing { .. } => row![
+                text("正在同步 Twiliscence 模組").width(Length::Fill),
                 cancel()
             ]
             .spacing(12)
@@ -731,12 +803,15 @@ impl App {
         });
 
         let selected = self.selected_instance();
-        let mut actions = row![
-            button("新增實例").on_press(Message::NewInstance),
-            space().width(Length::Fill),
-        ]
-        .spacing(12)
-        .align_y(Center);
+        let has_twiliscence = self.instances.iter().any(|i| i.twiliscence);
+        let mut actions = row![button("新增實例").on_press(Message::NewInstance)]
+            .push(
+                (!has_twiliscence)
+                    .then(|| button("加入 Twiliscence").on_press(Message::AddTwiliscence)),
+            )
+            .push(space().width(Length::Fill))
+            .spacing(12)
+            .align_y(Center);
         match selected {
             Some(instance) if self.confirm_delete => {
                 actions = actions

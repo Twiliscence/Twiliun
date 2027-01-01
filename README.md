@@ -6,6 +6,19 @@
 
 Azure 應用程式的「驗證」需要兩項設定：裝置代碼登入要開啟「允許公用用戶端流程」，瀏覽器登入要在「行動裝置和傳統型應用程式」平台加入重新導向 URI `http://localhost`。啟動器不使用 client secret。
 
+## Twiliscence 專屬實例
+
+啟動時從 `https://launcher.twiliscence.com/pack.json` 取得設定，格式見 [docs/pack.example.json](docs/pack.example.json)。
+
+- `minecraft`：遊戲版本
+- `loader`：`kind` 是 `fabric`、`neoforge` 或 `forge`，`version` 是載入器版本。不裝就省略
+- `server`：啟動後直接連線的位址，不連就省略
+- `mods`：每個模組的檔名、下載網址 (https) 和 SHA-1
+
+清單移除的模組會從玩家的 `mods` 資料夾刪掉，玩家自己放的模組不動。連不上時使用上次取得的設定。
+
+網站架好前，可以把同格式的檔案存成 `%APPDATA%\Twiliun\twiliscence.json`，啟動器會改讀這個檔案。
+
 ## 建置
 
 目前用 Rust 1.101 建置。Windows 另外需要 Visual Studio Build Tools 的 C++ 工具。

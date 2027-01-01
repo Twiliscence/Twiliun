@@ -21,6 +21,12 @@ pub struct Instance {
     pub memory_gb: u32,
     #[serde(default)]
     pub loader: Option<Loader>,
+    /// Twiliscence 專屬實例，版本和模組跟著設定檔走
+    #[serde(default)]
+    pub twiliscence: bool,
+    /// 啟動後直接連線的伺服器
+    #[serde(default)]
+    pub server: Option<String>,
     /// 前一版設定檔的欄位，讀取後轉成 loader
     #[serde(default, skip_serializing)]
     fabric: Option<String>,
@@ -56,6 +62,8 @@ pub fn list(data_dir: &Path) -> Result<Vec<Instance>, String> {
             version: id.clone(),
             memory_gb: DEFAULT_MEMORY_GB,
             loader: None,
+            twiliscence: false,
+            server: None,
             fabric: None,
         });
         let loader = instance.loader.or(instance.fabric.map(Loader::Fabric));
@@ -131,6 +139,8 @@ pub fn create(
         version: version.to_owned(),
         memory_gb: DEFAULT_MEMORY_GB,
         loader,
+        twiliscence: false,
+        server: None,
         fabric: None,
     };
     if instance.loader.is_some() {

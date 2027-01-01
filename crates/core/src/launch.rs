@@ -75,6 +75,24 @@ pub struct Launch {
     pub(crate) version_type: String,
 }
 
+impl Launch {
+    /// 啟動後直接連進伺服器
+    pub fn join_server(&mut self, server: &str) {
+        // 1.20 起用 --quickPlayMultiplayer，之前的版本用 --server
+        let arguments = if self.asset_index.parse::<u32>().is_ok_and(|id| id >= 5) {
+            vec!["--quickPlayMultiplayer".to_owned(), server.to_owned()]
+        } else {
+            let (host, port) = server.rsplit_once(':').unwrap_or((server, "25565"));
+            ["--server", host, "--port", port]
+                .map(str::to_owned)
+                .to_vec()
+        };
+        self.arguments
+            .game
+            .extend(arguments.into_iter().map(Argument::Plain));
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum GameEvent {
     Line(String),
@@ -319,6 +337,10 @@ mod tests {
             launch = loader::install(client, launch, loader).await.unwrap();
         }
 
+        if let Ok(server) = std::env::var("TWILIUN_TEST_SERVER") {
+            launch.join_server(&server);
+        }
+
         // 假的權杖：只確認遊戲開得起來，不能登入伺服器
         let account = Account {
             uuid: "0".repeat(32),
@@ -332,7 +354,8 @@ mod tests {
         let mut seen = Vec::new();
         let started = tokio::time::timeout(Duration::from_secs(120), async {
             while let Some(GameEvent::Line(line)) = events.next().await {
-                let done = line.contains("Sound engine started");
+                let marker = std::env::var("TWILIUN_TEST_MARKER");
+                let done = line.contains(marker.as_deref().unwrap_or("Sound engine started"));
                 seen.push(line);
                 if done {
                     return true;
