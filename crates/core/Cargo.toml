@@ -1,0 +1,15 @@
+[package]
+name = "twiliun-core"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.23.1"
+getrandom = "0.4.4"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11.3"
+tokio.workspace = true

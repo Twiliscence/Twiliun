@@ -1,0 +1,11 @@
+[package]
+name = "twiliun"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+iced.workspace = true
+open.workspace = true
+twiliun-core = { path = "../core" }
