@@ -9,6 +9,7 @@ use iced::widget::{
 };
 use iced::{Center, Color, Element, Font, Length, Task, Theme, clipboard, task};
 use twiliun_core::auth::{self, Account, DeviceCode};
+use twiliun_core::fabric;
 use twiliun_core::install::{self, Plan};
 use twiliun_core::instances::{self, Instance};
 use twiliun_core::launch::{self, GameEvent, Launch};
@@ -89,6 +90,9 @@ struct App {
     playing: Option<Instance>,
     /// Some 代表正在新增實例，內容是名稱
     new_name: Option<String>,
+    new_fabric: bool,
+    /// 正在查詢 Fabric Loader 版本
+    creating: bool,
     confirm_delete: bool,
     notice: Option<String>,
     log: Vec<String>,
@@ -122,6 +126,11 @@ enum Message {
     NewInstance,
     NameChanged(String),
     CreateInstance,
+    UseFabric(bool),
+    LoaderFound {
+        version: String,
+        loader: Result<String, String>,
+    },
     CancelCreate,
     OpenFolder,
     AskDelete,
@@ -149,10 +158,16 @@ impl fmt::Display for Memory {
     }
 }
 
-fn prepare(version: Version, id: &str) -> Result<Task<Message>, String> {
+fn prepare(version: Version, instance: &Instance) -> Result<Task<Message>, String> {
     let dir = install::data_dir()?;
-    let game_dir = instances::game_dir(&dir, id)?;
-    let plan = install::plan(install::client()?, version, dir, game_dir);
+    let game_dir = instances::game_dir(&dir, &instance.id)?;
+    let plan = install::plan(
+        install::client()?,
+        version,
+        dir,
+        game_dir,
+        instance.fabric.clone(),
+    );
     let plan = async move { plan.await.map(Box::new) };
     Ok(Task::perform(plan, Message::Planned))
 }
@@ -171,6 +186,8 @@ impl App {
             instance: None,
             playing: None,
             new_name: None,
+            new_fabric: false,
+            creating: false,
             confirm_delete: false,
             notice: None,
             log: Vec::new(),
@@ -289,7 +306,7 @@ impl App {
                             Install::Failed(format!("版本清單裡沒有 {}", instance.version));
                         return Task::none();
                     };
-                    match prepare(version, &instance.id) {
+                    match prepare(version, &instance) {
                         Ok(task) => {
                             let (task, handle) = task.abortable();
                             self.install = Install::Preparing {
@@ -355,19 +372,41 @@ impl App {
             Message::NewInstance => {
                 self.new_name = Some(String::new());
                 self.selected = None;
+                self.new_fabric = false;
+                self.creating = false;
+                self.notice = None;
                 self.confirm_delete = false;
             }
             Message::NameChanged(name) => self.new_name = Some(name),
             Message::CancelCreate => self.new_name = None,
+            Message::UseFabric(use_fabric) => self.new_fabric = use_fabric,
             Message::CreateInstance => {
-                if let (Some(name), Some(version)) = (&self.new_name, &self.selected) {
-                    match install::data_dir().and_then(|dir| instances::create(&dir, name, version))
-                    {
-                        Ok(instance) => {
-                            self.instance = Some(instance.id);
-                            self.new_name = None;
-                            self.reload();
-                        }
+                let Some(version) = self.selected.clone() else {
+                    return Task::none();
+                };
+                self.notice = None;
+                if !self.new_fabric {
+                    self.create_instance(&version, None);
+                    return Task::none();
+                }
+                match install::client() {
+                    Ok(client) => {
+                        self.creating = true;
+                        let lookup = fabric::latest_loader(client, version.clone());
+                        return Task::perform(lookup, move |loader| Message::LoaderFound {
+                            version: version.clone(),
+                            loader,
+                        });
+                    }
+                    Err(error) => self.notice = Some(error),
+                }
+            }
+            Message::LoaderFound { version, loader } => {
+                // 等待期間按了取消就不建立
+                if self.creating && self.new_name.is_some() {
+                    self.creating = false;
+                    match loader {
+                        Ok(loader) => self.create_instance(&version, Some(loader)),
                         Err(error) => self.notice = Some(error),
                     }
                 }
@@ -421,6 +460,20 @@ impl App {
             ThemeChoice::System => None,
             ThemeChoice::Light => Some(Theme::Light),
             ThemeChoice::Dark => Some(Theme::Dark),
+        }
+    }
+
+    fn create_instance(&mut self, version: &str, loader: Option<String>) {
+        let Some(name) = &self.new_name else {
+            return;
+        };
+        match install::data_dir().and_then(|dir| instances::create(&dir, name, version, loader)) {
+            Ok(instance) => {
+                self.instance = Some(instance.id);
+                self.new_name = None;
+                self.reload();
+            }
+            Err(error) => self.notice = Some(error),
         }
     }
 
@@ -598,7 +651,10 @@ impl App {
             };
             button(row![
                 text(&instance.name).width(Length::Fill),
-                text(&instance.version),
+                text(match instance.fabric {
+                    Some(_) => format!("{} Fabric", instance.version),
+                    None => instance.version.clone(),
+                }),
             ])
             .width(Length::Fill)
             .style(style)
@@ -689,14 +745,19 @@ impl App {
             text_input("實例名稱，留空就用版本號", name).on_input(Message::NameChanged),
             versions,
             row![
+                checkbox(self.new_fabric)
+                    .label("安裝 Fabric")
+                    .on_toggle(Message::UseFabric),
                 space().width(Length::Fill),
                 button("取消")
                     .style(button::secondary)
                     .on_press(Message::CancelCreate),
-                button("建立")
-                    .on_press_maybe(self.selected.is_some().then_some(Message::CreateInstance)),
+                button("建立").on_press_maybe(
+                    (self.selected.is_some() && !self.creating).then_some(Message::CreateInstance),
+                ),
             ]
-            .spacing(12),
+            .spacing(12)
+            .align_y(Center),
         ]
         .spacing(12)
         .into()

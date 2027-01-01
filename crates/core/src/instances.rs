@@ -18,6 +18,9 @@ pub struct Instance {
     pub name: String,
     pub version: String,
     pub memory_gb: u32,
+    /// Fabric Loader 版本，建立時固定下來
+    #[serde(default)]
+    pub fabric: Option<String>,
 }
 
 pub fn game_dir(data_dir: &Path, id: &str) -> Result<PathBuf, String> {
@@ -49,6 +52,7 @@ pub fn list(data_dir: &Path) -> Result<Vec<Instance>, String> {
             name: id.clone(),
             version: id.clone(),
             memory_gb: DEFAULT_MEMORY_GB,
+            fabric: None,
         });
         instances.push(Instance { id, ..instance });
     }
@@ -83,7 +87,12 @@ fn folder_name(name: &str) -> String {
     }
 }
 
-pub fn create(data_dir: &Path, name: &str, version: &str) -> Result<Instance, String> {
+pub fn create(
+    data_dir: &Path,
+    name: &str,
+    version: &str,
+    fabric: Option<String>,
+) -> Result<Instance, String> {
     let name = match name.trim() {
         "" => version,
         name => name,
@@ -111,7 +120,12 @@ pub fn create(data_dir: &Path, name: &str, version: &str) -> Result<Instance, St
         name: name.to_owned(),
         version: version.to_owned(),
         memory_gb: DEFAULT_MEMORY_GB,
+        fabric,
     };
+    if instance.fabric.is_some() {
+        fs::create_dir_all(game_dir(data_dir, &instance.id)?.join("mods"))
+            .map_err(|e| format!("無法建立 mods 資料夾：{e}"))?;
+    }
     save(data_dir, &instance)?;
     Ok(instance)
 }
@@ -143,8 +157,8 @@ mod tests {
     #[test]
     fn create_list_and_adopt() {
         let dir = std::env::temp_dir().join(format!("twiliun-test-{}", std::process::id()));
-        let first = create(&dir, "a", "1.0").unwrap();
-        let second = create(&dir, "a", "2.0").unwrap();
+        let first = create(&dir, "a", "1.0", None).unwrap();
+        let second = create(&dir, "a", "2.0", Some("0.1".into())).unwrap();
         assert_eq!((first.id.as_str(), second.id.as_str()), ("a", "a (2)"));
         fs::create_dir_all(dir.join("instances").join("1.12.2")).unwrap();
 

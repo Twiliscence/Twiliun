@@ -290,7 +290,15 @@ mod tests {
         let manifest = crate::versions::fetch_manifest().await.unwrap();
         let version = manifest.versions.into_iter().find(|v| v.id == id).unwrap();
         let game_dir = dir.join("instances").join(&id);
-        let plan = install::plan(client.clone(), version, dir, game_dir)
+        let loader = match std::env::var("TWILIUN_TEST_FABRIC") {
+            Ok(_) => Some(
+                crate::fabric::latest_loader(client.clone(), id.clone())
+                    .await
+                    .unwrap(),
+            ),
+            Err(_) => None,
+        };
+        let plan = install::plan(client.clone(), version, dir, game_dir, loader)
             .await
             .unwrap();
         let mut results = install::download_all(client, plan.files).boxed();

@@ -10,9 +10,9 @@ use reqwest::Client;
 use serde::Deserialize;
 use sha1::{Digest, Sha1};
 
-use crate::java;
 use crate::launch::{Argument, Arguments, Launch, LegacyAssets};
 use crate::versions::Version;
+use crate::{fabric, java};
 
 const RESOURCES_URL: &str = "https://resources.download.minecraft.net";
 const PARALLEL: usize = 16;
@@ -227,6 +227,7 @@ pub async fn plan(
     version: Version,
     dir: PathBuf,
     game_dir: PathBuf,
+    fabric_loader: Option<String>,
 ) -> Result<Plan, String> {
     let version_dir = safe_join(&dir.join("versions"), &version.id)?;
     let json = Download {
@@ -298,6 +299,19 @@ pub async fn plan(
     let java = java::plan(&client, &component, &dir).await?;
     files.extend(java.files);
 
+    let mut main_class = file.main_class;
+    let mut loader_jvm = Vec::new();
+    let mut loader_game = Vec::new();
+    if let Some(loader) = fabric_loader {
+        let fabric = fabric::plan(&client, &version.id, &loader, &dir.join("libraries")).await?;
+        files.extend(fabric.files);
+        // 放在前面，同名的類別以 loader 附的版本為準
+        classpath.splice(0..0, fabric.classpath);
+        main_class = fabric.main_class;
+        loader_jvm = fabric.jvm;
+        loader_game = fabric.game;
+    }
+
     // 不同資源可能是同一個檔案，重複下載會互相覆寫
     files.sort_by(|a, b| a.path.cmp(&b.path));
     files.dedup_by(|a, b| a.path == b.path);
@@ -318,15 +332,20 @@ pub async fn plan(
             .map(Argument::Plain)
             .into_iter()
             .chain(arguments.jvm)
+            .chain(loader_jvm.into_iter().map(Argument::Plain))
             .collect(),
-        game: arguments.game,
+        game: arguments
+            .game
+            .into_iter()
+            .chain(loader_game.into_iter().map(Argument::Plain))
+            .collect(),
     };
 
     Ok(Plan {
         files,
         launch: Launch {
             java: java.executable,
-            main_class: file.main_class,
+            main_class,
             arguments,
             classpath,
             natives: libraries.natives,
@@ -498,7 +517,7 @@ mod tests {
         let manifest = crate::versions::fetch_manifest().await.unwrap();
         let version = manifest.versions.into_iter().find(|v| v.id == id).unwrap();
         let game_dir = dir.join("instances").join(&id);
-        let files = plan(client.clone(), version, dir, game_dir)
+        let files = plan(client.clone(), version, dir, game_dir, None)
             .await
             .unwrap()
             .files;
