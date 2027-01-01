@@ -238,7 +238,7 @@ pub async fn finish_login(data_dir: PathBuf, code: DeviceCode) -> Result<Account
 }
 
 /// 用保存的更新權杖登入並設為目前選的帳號，`uuid` 是 None 時用目前選的帳號。
-/// 沒有保存或已經失效時回傳 None，失效的帳號會從清單移除。
+/// 沒有保存或已經失效時回傳 None，帳號仍留在清單上。
 pub async fn restore_login(
     data_dir: PathBuf,
     uuid: Option<String>,
@@ -272,11 +272,9 @@ pub async fn restore_login(
         if let Some(token) = token {
             break token;
         }
-        let (data_dir, uuid) = (data_dir.clone(), target.clone());
-        let removed = blocking(move |vault| {
-            accounts::forget_stale(vault, &data_dir, &uuid, secret.as_deref())
-        })
-        .await?;
+        let uuid = target.clone();
+        let removed =
+            blocking(move |vault| accounts::forget_stale(vault, &uuid, secret.as_deref())).await?;
         // 沒有移除表示期間換了新權杖，用新的再試一次
         if removed {
             return Ok(None);

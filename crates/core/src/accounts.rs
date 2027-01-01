@@ -71,17 +71,17 @@ pub(crate) fn remove_by_user(vault: &dyn Vault, data_dir: &Path, uuid: &str) -> 
     forget(vault, data_dir, uuid)
 }
 
-/// 權杖失效時移除帳號。保存的權杖已經不是 `used` 時什麼都不做，回傳 false
+/// 權杖失效時刪掉它，帳號留在清單上讓玩家重新登入。
+/// 保存的權杖已經不是 `used` 時什麼都不做，回傳 false
 pub(crate) fn forget_stale(
     vault: &dyn Vault,
-    data_dir: &Path,
     uuid: &str,
     used: Option<&[u8]>,
 ) -> Result<bool, String> {
     if vault.get(&token_user(uuid))?.as_deref() != used {
         return Ok(false);
     }
-    forget(vault, data_dir, uuid)?;
+    vault.delete(&token_user(uuid))?;
     Ok(true)
 }
 
@@ -300,9 +300,10 @@ mod tests {
         vault.set(LEGACY_USER, b"old").unwrap();
 
         // 別處已經換了新權杖，用舊權杖得到的失效結果不能刪掉它
-        assert_eq!(forget_stale(&vault, &dir, "a", Some(b"old")), Ok(false));
+        assert_eq!(forget_stale(&vault, "a", Some(b"old")), Ok(false));
         assert_eq!(load(&dir).unwrap().accounts.len(), 1);
-        assert_eq!(forget_stale(&vault, &dir, "a", Some(b"new")), Ok(true));
+        assert_eq!(forget_stale(&vault, "a", Some(b"new")), Ok(true));
+        assert_eq!(load(&dir).unwrap().accounts.len(), 1);
         assert!(vault.get(LEGACY_USER).unwrap().is_some());
 
         add(Source::Login).unwrap();

@@ -12,8 +12,20 @@ use twiliun_core::avatar;
 
 use crate::{App, Place, theme, view};
 
+/// 保存的登入最近一次檢查的結果，沒檢查過的帳號沒有紀錄
+#[derive(Clone, Copy, PartialEq)]
+enum Status {
+    Ok,
+    /// 暫時連不上之類的，可以重試
+    Failed,
+    Expired,
+}
+
 #[derive(Default)]
 pub struct State {
+    status: HashMap<String, Status>,
+    /// 正在還原的帳號
+    checking: Option<String>,
     list: Accounts,
     pub current: Option<Account>,
     // 換下一個帳號時丟掉 Handle，前一次的還原跟著中止
@@ -110,6 +122,7 @@ impl App {
     }
 
     fn restore(&mut self, uuid: Option<String>) -> Task<crate::Message> {
+        self.account.checking = uuid.clone().or_else(|| self.account.list.selected.clone());
         let restore = auth::restore_login(self.data_dir.clone(), uuid);
         let (task, handle) = Task::perform(restore, |r| wrap(Message::Restored(r))).abortable();
         self.account.restoring = Some(handle.abort_on_drop());
@@ -178,6 +191,7 @@ impl App {
             Message::LoggedIn(Ok(account)) => {
                 self.account.adding = None;
                 self.animate();
+                self.account.status.insert(account.uuid.clone(), Status::Ok);
                 self.account.expired = false;
                 self.account.restoring = None;
                 self.account.current = Some(account);
@@ -227,20 +241,32 @@ impl App {
             }
             Message::Restored(result) => {
                 self.account.restoring = None;
+                let target = self.account.checking.take();
+                let status = match &result {
+                    Ok(Some(_)) => Status::Ok,
+                    Ok(None) => Status::Expired,
+                    Err(_) => Status::Failed,
+                };
+                if let Some(uuid) = target.clone() {
+                    self.account.status.insert(uuid, status);
+                }
                 match result {
-                    Ok(account) => {
-                        self.account.expired =
-                            account.is_none() && self.account.list.selected.is_some();
-                        self.account.current = account;
+                    Ok(Some(account)) => {
+                        self.account.expired = false;
+                        self.account.current = Some(account);
                     }
+                    // 檢查別的帳號失效時，目前登入的帳號不受影響
+                    Ok(None) if target == self.account.list.selected => {
+                        self.account.expired = target.is_some();
+                        self.account.current = None;
+                    }
+                    Ok(None) => {}
                     // 網路問題之類的，帳號留著可以重試
                     Err(error) => self.error = Some((Place::Account, error)),
                 }
                 return self.load_accounts();
             }
             Message::Refresh(uuid) => {
-                self.account.close_menu();
-                self.account.expired = false;
                 self.error = None;
                 return self.restore(Some(uuid));
             }
@@ -257,6 +283,7 @@ impl App {
                     self.account.current = None;
                 }
                 self.account.restoring = None;
+                self.account.status.remove(&uuid);
                 let remove = accounts::remove(self.data_dir.clone(), uuid);
                 return Task::perform(remove, |r| wrap(Message::Removed(r)));
             }
@@ -295,7 +322,45 @@ impl App {
         theme::face(face.map(Vec::as_slice), size)
     }
 
-    /// 右上角的頭像和遊戲 ID
+    /// 狀態燈。顏色之外另有提示文字
+    fn status_dot<'a>(&self, uuid: &str) -> Element<'a, crate::Message> {
+        let t = self.t();
+        let status = self.account.status.get(uuid).copied();
+        let label = match status {
+            Some(Status::Ok) => t.status_ok,
+            Some(Status::Failed) => t.status_failed,
+            Some(Status::Expired) => t.sign_in_again,
+            None => t.status_unknown,
+        };
+        let dot = container(space())
+            .width(12)
+            .height(12)
+            .style(move |theme: &iced::Theme| {
+                let palette = theme.palette();
+                let color = match status {
+                    Some(Status::Ok) => palette.success,
+                    Some(Status::Failed) => palette.warning,
+                    Some(Status::Expired) => palette.danger,
+                    None => palette.text.scale_alpha(0.4),
+                };
+                container::Style {
+                    background: Some(color.into()),
+                    ..container::Style::default()
+                }
+            });
+        view::tip(dot, label)
+    }
+
+    fn reload_button<'a>(&'a self, uuid: &str) -> Element<'a, crate::Message> {
+        view::tip(
+            view::icon_button(theme::Icon::Reload).on_press_maybe(
+                (!self.account.restoring()).then(|| wrap(Message::Refresh(uuid.to_owned()))),
+            ),
+            self.t().refresh,
+        )
+    }
+
+    /// 右上角的狀態燈、頭像、遊戲 ID 和重新整理
     pub fn account_button(&self) -> Element<'_, crate::Message> {
         let t = self.t();
         let current = self.account.current.as_ref();
@@ -313,13 +378,18 @@ impl App {
         let uuid = current
             .map(|a| a.uuid.as_str())
             .or_else(|| selected.map(|a| a.uuid.as_str()));
-        view::secondary(
+        let menu = view::secondary(
             row![self.face(uuid, 24.0), text(name)]
                 .spacing(8)
                 .align_y(Center),
         )
-        .on_press(wrap(Message::ToggleMenu))
-        .into()
+        .on_press(wrap(Message::ToggleMenu));
+        row![uuid.map(|u| self.status_dot(u))]
+            .push(menu)
+            .push(uuid.map(|u| self.reload_button(u)))
+            .spacing(8)
+            .align_y(Center)
+            .into()
     }
 
     /// 帳號清單浮在畫面右上角，點外面關閉
@@ -344,6 +414,7 @@ impl App {
             } else {
                 let selected = self.account.list.selected.as_ref() == Some(uuid);
                 row![
+                    self.status_dot(uuid),
                     button(
                         row![self.face(Some(uuid), 24.0), text(&account.name)]
                             .spacing(8)
@@ -352,6 +423,7 @@ impl App {
                     .width(Length::Fill)
                     .style(theme::list_item(selected))
                     .on_press(wrap(Message::Switch(uuid.clone()))),
+                    self.reload_button(uuid),
                     view::tip(
                         view::icon_button(theme::Icon::Trash)
                             .on_press(wrap(Message::AskRemove(uuid.clone()))),
@@ -363,16 +435,6 @@ impl App {
                 .into()
             };
             list = list.push(row);
-        }
-        if let Some(uuid) = self.selected_account() {
-            list = list.push(
-                view::secondary(t.refresh)
-                    .width(Length::Fill)
-                    .on_press_maybe(
-                        (!self.account.restoring())
-                            .then(|| wrap(Message::Refresh(uuid.to_owned()))),
-                    ),
-            );
         }
         list = list.push(
             view::secondary(
