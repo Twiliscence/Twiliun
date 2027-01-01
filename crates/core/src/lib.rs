@@ -6,4 +6,5 @@ mod java;
 pub mod launch;
 pub mod loader;
 pub mod pack;
+pub mod settings;
 pub mod versions;

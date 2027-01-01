@@ -10,6 +10,8 @@ use crate::install::{Download, download_all_now, fetch_text};
 use crate::instances::{self, Instance};
 use crate::loader::Loader;
 
+/// 設定檔沒有指定伺服器，或還沒有設定檔時連到這裡
+const DEFAULT_SERVER: &str = "launcher.twiliscence.com";
 const PACK_URL: &str = "https://launcher.twiliscence.com/pack.json";
 /// 資料夾裡有這個檔案時取代網路上的設定，用來測試
 const LOCAL_PACK: &str = "twiliscence.json";
@@ -57,9 +59,10 @@ fn parse(json: &str) -> Result<Pack, String> {
     Ok(pack)
 }
 
-async fn load(client: &Client, data_dir: &Path, game_dir: &Path) -> Result<Pack, String> {
+/// 網站上拿不到設定，也沒有上次的紀錄時回傳 None
+async fn load(client: &Client, data_dir: &Path, game_dir: &Path) -> Result<Option<Pack>, String> {
     if let Ok(json) = tokio::fs::read_to_string(data_dir.join(LOCAL_PACK)).await {
-        return parse(&json);
+        return parse(&json).map(Some);
     }
     let cached = game_dir.join(CACHED_PACK);
     match fetch_text(client, PACK_URL).await {
@@ -67,11 +70,11 @@ async fn load(client: &Client, data_dir: &Path, game_dir: &Path) -> Result<Pack,
             let pack = parse(&json)?;
             // 寫不進快取不影響這次啟動
             let _ = tokio::fs::write(cached, json).await;
-            Ok(pack)
+            Ok(Some(pack))
         }
-        Err(error) => match tokio::fs::read_to_string(cached).await {
-            Ok(json) => parse(&json),
-            Err(_) => Err(format!("無法取得 Twiliscence 設定：{error}")),
+        Err(_) => match tokio::fs::read_to_string(cached).await {
+            Ok(json) => parse(&json).map(Some),
+            Err(_) => Ok(None),
         },
     }
 }
@@ -123,11 +126,15 @@ pub async fn sync(
     mut instance: Instance,
 ) -> Result<Instance, String> {
     let game_dir = instances::game_dir(&data_dir, &instance.id)?;
-    let pack = load(&client, &data_dir, &game_dir).await?;
-    sync_mods(&client, &pack.mods, &game_dir).await?;
-    instance.version = pack.minecraft;
-    instance.loader = pack.loader;
-    instance.server = pack.server;
+    // 沒有設定時沿用實例目前的版本和模組
+    let mut server = None;
+    if let Some(pack) = load(&client, &data_dir, &game_dir).await? {
+        sync_mods(&client, &pack.mods, &game_dir).await?;
+        instance.version = pack.minecraft;
+        instance.loader = pack.loader;
+        server = pack.server;
+    }
+    instance.server = Some(server.unwrap_or_else(|| DEFAULT_SERVER.to_owned()));
     instances::save(&data_dir, &instance)?;
     Ok(instance)
 }
@@ -169,7 +176,7 @@ mod tests {
             .unwrap();
         let client = crate::install::client().unwrap();
         let synced = sync(client, dir, instance).await.unwrap();
-        assert_eq!(synced.server.as_deref(), Some("play.example.com"));
+        assert_eq!(synced.server.as_deref(), Some("launcher.twiliscence.com"));
         assert!(game_dir.join("mods").read_dir().unwrap().next().is_some());
     }
 
