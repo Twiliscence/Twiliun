@@ -2,15 +2,15 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use futures::stream::{self, Stream, StreamExt};
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 
 use crate::auth::Account;
 use crate::install::{Rule, allowed};
+use crate::limits::{self, Limits};
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Arguments {
@@ -204,16 +204,45 @@ fn prepare_files(launch: &Launch) -> Result<(), String> {
 }
 
 /// 啟動遊戲。所有檔案要先下載完成。
-pub fn spawn(launch: &Launch, account: &Account, memory_gb: u32) -> Result<Child, String> {
+/// 限制套用失敗時回傳錯誤，不會讓遊戲在沒有限制的狀態下執行。
+pub fn spawn(
+    launch: &Launch,
+    account: &Account,
+    memory_gb: u32,
+    limits: &Limits,
+) -> Result<Child, String> {
     prepare_files(launch)?;
-    Command::new(&launch.java)
-        .args(command_line(launch, account, memory_gb)?)
-        .current_dir(&launch.game_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("無法執行 Java：{e}"))
+    let args = command_line(launch, account, memory_gb)?;
+    limits::spawn(&launch.java, &args, &launch.game_dir, memory_gb, limits)
+}
+
+/// 請遊戲自己關閉，讓它有機會存檔。成功只代表要求送出了，是否結束要看 [`events`]。
+/// 不可改成強制結束，存檔可能損壞。
+pub fn request_close(pid: u32) -> Result<(), String> {
+    let pid = pid.to_string();
+    let mut command;
+    if cfg!(windows) {
+        // 不帶 /F 時送出關閉視窗的訊息
+        command = std::process::Command::new("taskkill");
+        command.args(["/PID", &pid]);
+    } else {
+        command = std::process::Command::new("kill");
+        command.args(["-TERM", &pid]);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = command
+        .output()
+        .map_err(|e| format!("無法要求遊戲關閉：{e}"))?;
+    output
+        .status
+        .success()
+        .then_some(())
+        .ok_or_else(|| "無法要求遊戲關閉".to_owned())
 }
 
 /// log4j 的 XML 輸出只留下訊息內容
@@ -267,6 +296,8 @@ pub fn events(mut child: Child, account: &Account) -> impl Stream<Item = GameEve
 
 #[cfg(test)]
 mod tests {
+    use tokio::process::Command;
+
     use super::*;
 
     #[test]
@@ -281,6 +312,18 @@ mod tests {
         let json = r#"[{"rules":[{"action":"allow","features":{"is_demo_user":true}}],"value":"--demo"},"--keep"]"#;
         let arguments: Vec<Argument> = serde_json::from_str(json).unwrap();
         assert_eq!(expand(&arguments, &HashMap::new()), ["--keep"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_request_ends_process() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        request_close(child.id()).unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(15));
     }
 
     #[test]
@@ -348,7 +391,7 @@ mod tests {
             access_token: "test-token".into(),
             remembered: false,
         };
-        let child = spawn(&launch, &account, 2).unwrap();
+        let child = spawn(&launch, &account, 2, &Limits::default()).unwrap();
         let pid = child.id().unwrap().to_string();
         let mut events = events(child, &account).boxed();
         let mut seen = Vec::new();

@@ -11,6 +11,15 @@
       "file": "fabric-api-0.119.4+1.21.4.jar",
       "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/p96k10UR/fabric-api-0.119.4%2B1.21.4.jar",
       "sha1": "1c7871b6af04edc8b8f0dbad12606d67f6118a11"
+    },
+    {
+      "file": "sodium-fabric-0.6.13+mc1.21.4.jar",
+      "url": "https://cdn.modrinth.com/data/AANobbMI/versions/c3YkZvne/sodium-fabric-0.6.13%2Bmc1.21.4.jar",
+      "sha1": "c881d2db971207c396b5629632437f1520c0c478",
+      "optional": true,
+      "name": "Sodium",
+      "description": "提高畫面更新率",
+      "default": true
     }
   ]
 }

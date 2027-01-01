@@ -2,6 +2,7 @@
 //! 啟動器是公開用戶端，不可加入 client secret。
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -13,11 +14,11 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::accounts::{self, LEGACY_USER, SavedAccount, Source, blocking, token_user};
+
 const CLIENT_ID: &str = "54bc1b93-2e74-4d8c-be1a-af6e4a4c0e8e";
 // offline_access 讓 Microsoft 發更新權杖，重開啟動器不用再登入
 const SCOPE: &str = "XboxLive.signin offline_access";
-const KEYRING_SERVICE: &str = "Twiliun";
-const KEYRING_USER: &str = "microsoft-refresh-token";
 const DEVICE_CODE_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
 const AUTHORIZE_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize";
 const TOKEN_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
@@ -42,7 +43,7 @@ pub struct Account {
     pub uuid: String,
     pub name: String,
     pub access_token: String,
-    /// 更新權杖是否存進系統的憑證管理員
+    /// 帳號是否已保存，下次可以自動登入
     pub remembered: bool,
 }
 
@@ -88,11 +89,17 @@ pub async fn request_device_code() -> Result<DeviceCode, String> {
 }
 
 /// 瀏覽器登入：授權碼流程加 PKCE，Microsoft 把授權碼送回本機的臨時連接埠。
-pub async fn browser_login(open_url: impl FnOnce(&str)) -> Result<Account, String> {
+/// 成功後帳號會保存並設為目前選的帳號。
+pub async fn browser_login(
+    data_dir: PathBuf,
+    open_url: impl FnOnce(&str),
+) -> Result<Account, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    // 瀏覽器可能把 localhost 解析成 ::1，沒有 IPv6 的系統只用 IPv4
+    let listener6 = TcpListener::bind(("::1", port)).await.ok();
     let redirect_uri = format!("http://localhost:{port}");
     let verifier = random_token()?;
     let state = random_token()?;
@@ -112,9 +119,12 @@ pub async fn browser_login(open_url: impl FnOnce(&str)) -> Result<Account, Strin
     .map_err(|e| e.to_string())?;
     open_url(url.as_str());
 
-    let code = tokio::time::timeout(Duration::from_secs(300), wait_for_code(listener, &state))
-        .await
-        .map_err(|_| "瀏覽器登入逾時，請重新登入".to_owned())??;
+    let code = tokio::time::timeout(
+        Duration::from_secs(300),
+        wait_for_code(listener, listener6, &state),
+    )
+    .await
+    .map_err(|_| "瀏覽器登入逾時，請重新登入".to_owned())??;
 
     let client = client()?;
     let form = [
@@ -128,7 +138,7 @@ pub async fn browser_login(open_url: impl FnOnce(&str)) -> Result<Account, Strin
     if !status.is_success() {
         return Err(format!("Microsoft 登入失敗 ({status})"));
     }
-    sign_in(&client, &body).await
+    sign_in(&client, &data_dir, &body).await
 }
 
 fn random_token() -> Result<String, String> {
@@ -165,16 +175,38 @@ async fn read_request_line(stream: &mut TcpStream) -> Option<String> {
             break;
         }
         buffer.extend_from_slice(&chunk[..read]);
-        if let Some(end) = buffer.iter().position(|&b| b == b'\n') {
-            return String::from_utf8(buffer[..end].to_vec()).ok();
+        // 標頭要讀完，留著沒讀就關閉連線，瀏覽器會收到連線重設而不是回應
+        if buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
         }
     }
-    None
+    let end = buffer.iter().position(|&b| b == b'\n')?;
+    String::from_utf8(buffer[..end].to_vec()).ok()
 }
 
-async fn wait_for_code(listener: TcpListener, state: &str) -> Result<String, String> {
+async fn accept(listener: &TcpListener, other: Option<&TcpListener>) -> std::io::Result<TcpStream> {
+    let other = async {
+        match other {
+            Some(listener) => listener.accept().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        accepted = listener.accept() => accepted,
+        accepted = other => accepted,
+    }
+    .map(|(stream, _)| stream)
+}
+
+async fn wait_for_code(
+    listener: TcpListener,
+    listener6: Option<TcpListener>,
+    state: &str,
+) -> Result<String, String> {
     loop {
-        let (mut stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
+        let mut stream = accept(&listener, listener6.as_ref())
+            .await
+            .map_err(|e| e.to_string())?;
         // 瀏覽器可能先開一條不送資料的連線，限時讀取以免卡住
         let line = tokio::time::timeout(Duration::from_secs(5), read_request_line(&mut stream))
             .await
@@ -198,74 +230,124 @@ async fn wait_for_code(listener: TcpListener, state: &str) -> Result<String, Str
     }
 }
 
-/// 等使用者輸入裝置代碼，再換成 Minecraft 帳號。
-pub async fn finish_login(code: DeviceCode) -> Result<Account, String> {
+/// 等使用者輸入裝置代碼，再換成 Minecraft 帳號。成功後帳號會保存並設為目前選的帳號。
+pub async fn finish_login(data_dir: PathBuf, code: DeviceCode) -> Result<Account, String> {
     let client = client()?;
     let token = wait_for_token(&client, &code).await?;
-    sign_in(&client, &token).await
+    sign_in(&client, &data_dir, &token).await
 }
 
-/// 用上次保存的更新權杖登入。沒有保存或已經失效時回傳 None。
-pub async fn restore_login() -> Result<Option<Account>, String> {
-    let Some(refresh_token) = with_keyring(|entry| match entry.get_secret() {
-        Ok(secret) => Ok(String::from_utf8(secret).ok()),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(error),
-    })
-    .await?
-    else {
-        return Ok(None);
-    };
-
+/// 用保存的更新權杖登入並設為目前選的帳號，`uuid` 是 None 時用目前選的帳號。
+/// 沒有保存或已經失效時回傳 None，失效的帳號會從清單移除。
+pub async fn restore_login(
+    data_dir: PathBuf,
+    uuid: Option<String>,
+) -> Result<Option<Account>, String> {
     let client = client()?;
+    let legacy = migrate_legacy(&client, &data_dir).await;
+    let target = match uuid {
+        Some(uuid) => uuid,
+        None => match accounts::load(&data_dir)?.selected {
+            Some(uuid) => uuid,
+            None => return legacy,
+        },
+    };
+    // 剛轉移的就是要還原的帳號，不用再換一次權杖。其他帳號不受轉移失敗影響
+    if let Ok(Some(account)) = legacy
+        && account.uuid == target
+    {
+        if account.remembered {
+            accounts::select(&data_dir, &target)?;
+        }
+        return Ok(Some(account));
+    }
+
+    let token = loop {
+        let user = token_user(&target);
+        let secret = blocking(move |vault| vault.get(&user)).await?;
+        let token = match secret.as_deref().map(std::str::from_utf8) {
+            Some(Ok(refresh_token)) => refresh(&client, refresh_token).await?,
+            _ => None,
+        };
+        if let Some(token) = token {
+            break token;
+        }
+        let (data_dir, uuid) = (data_dir.clone(), target.clone());
+        let removed = blocking(move |vault| {
+            accounts::forget_stale(vault, &data_dir, &uuid, secret.as_deref())
+        })
+        .await?;
+        // 沒有移除表示期間換了新權杖，用新的再試一次
+        if removed {
+            return Ok(None);
+        }
+    };
+    let mut account =
+        minecraft_account(&client, field(&token, "/access_token", "Microsoft")?).await?;
+    account.remembered = keep(&data_dir, &account, &token, Source::Restore).await;
+    Ok(Some(account))
+}
+
+/// 用更新權杖換新的權杖。權杖已經失效時回傳 None。
+async fn refresh(client: &Client, refresh_token: &str) -> Result<Option<Value>, String> {
     let form = [
         ("client_id", CLIENT_ID),
         ("grant_type", "refresh_token"),
-        ("refresh_token", &refresh_token),
+        ("refresh_token", refresh_token),
         ("scope", SCOPE),
     ];
     let (status, body) = send(client.post(TOKEN_URL).form(&form)).await?;
     if body["error"].as_str() == Some("invalid_grant") {
-        logout().await?;
         return Ok(None);
     }
     if !status.is_success() {
         return Err(format!("自動登入失敗 ({status})"));
     }
-    sign_in(&client, &body).await.map(Some)
+    Ok(Some(body))
 }
 
-/// 刪除保存的登入狀態
-pub async fn logout() -> Result<(), String> {
-    with_keyring(|entry| match entry.delete_credential() {
-        Err(keyring::Error::NoEntry) => Ok(()),
-        other => other,
-    })
-    .await
+/// 舊版只存一個權杖，沒有名稱和 UUID，要登入一次才能轉進帳號清單。
+/// 新的位置存好之後才刪除舊的，中途失敗下次再試。
+async fn migrate_legacy(client: &Client, data_dir: &Path) -> Result<Option<Account>, String> {
+    let secret = blocking(|vault| vault.get(LEGACY_USER)).await?;
+    let Some(refresh_token) = secret.and_then(|s| String::from_utf8(s).ok()) else {
+        return Ok(None);
+    };
+    let Some(token) = refresh(client, &refresh_token).await? else {
+        blocking(|vault| vault.delete(LEGACY_USER)).await?;
+        return Ok(None);
+    };
+    let mut account =
+        minecraft_account(client, field(&token, "/access_token", "Microsoft")?).await?;
+    account.remembered = keep(data_dir, &account, &token, Source::Legacy).await;
+    if account.remembered {
+        // 刪不掉的話下次再轉移一次，同一個 UUID 不會重複
+        let _ = blocking(|vault| vault.delete(LEGACY_USER)).await;
+    }
+    Ok(Some(account))
 }
 
-// 憑證管理員的呼叫會卡住執行緒，Linux 版還不能在非同步環境裡直接呼叫
-async fn with_keyring<T: Send + 'static>(
-    action: impl FnOnce(keyring::Entry) -> keyring::Result<T> + Send + 'static,
-) -> Result<T, String> {
-    tokio::task::spawn_blocking(move || {
-        keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).and_then(action)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| format!("無法使用系統的憑證管理員：{e}"))
+/// 存不進去仍然可以玩，只是下次要重新登入
+async fn keep(data_dir: &Path, account: &Account, token: &Value, source: Source) -> bool {
+    let data_dir = data_dir.to_owned();
+    let saved = SavedAccount {
+        uuid: account.uuid.clone(),
+        name: account.name.clone(),
+    };
+    let secret = token["refresh_token"]
+        .as_str()
+        .map(|t| t.as_bytes().to_vec());
+    blocking(move |vault| accounts::remember(vault, &data_dir, saved, secret.as_deref(), source))
+        .await
+        .unwrap_or(false)
 }
 
-async fn sign_in(client: &Client, token: &Value) -> Result<Account, String> {
+async fn sign_in(client: &Client, data_dir: &Path, token: &Value) -> Result<Account, String> {
     let mut account =
         minecraft_account(client, field(token, "/access_token", "Microsoft")?).await?;
-    if let Some(refresh_token) = token["refresh_token"].as_str() {
-        let secret = refresh_token.as_bytes().to_vec();
-        // 存不進去仍然可以玩，只是下次要重新登入
-        account.remembered = with_keyring(move |entry| entry.set_secret(&secret))
-            .await
-            .is_ok();
-    }
+    // 先轉移舊版權杖，之後移除帳號時它才不會把帳號加回來。失敗不影響這次登入
+    let _ = migrate_legacy(client, data_dir).await;
+    account.remembered = keep(data_dir, &account, token, Source::Login).await;
     Ok(account)
 }
 

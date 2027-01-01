@@ -124,6 +124,10 @@ struct Asset {
 }
 
 pub fn data_dir() -> Result<PathBuf, String> {
+    // 測試介面時指向暫存資料夾，不動到玩家的資料
+    if let Some(dir) = std::env::var_os("TWILIUN_DATA_DIR").filter(|d| !d.is_empty()) {
+        return Ok(dir.into());
+    }
     dirs::data_dir()
         .map(|dir| dir.join("Twiliun"))
         .ok_or_else(|| "找不到使用者資料夾".to_owned())

@@ -1,10 +1,15 @@
+pub mod accounts;
 pub mod auth;
+pub mod avatar;
+pub mod content;
 mod fabric;
 pub mod install;
 pub mod instances;
 mod java;
 pub mod launch;
+pub mod limits;
 pub mod loader;
+pub mod modrinth;
 pub mod pack;
 pub mod settings;
 pub mod versions;

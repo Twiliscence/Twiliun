@@ -1,0 +1,158 @@
+//! Modrinth 的圖示和圖庫預覽：背景下載、解碼、縮到顯示大小，存在記憶體裡。
+
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::sync::LazyLock;
+
+use iced::widget::{container, image};
+use iced::{ContentFit, Element, Length, Task};
+use image::Handle;
+use twiliun_core::modrinth::Modrinth;
+
+use crate::theme::{self, Icon};
+use crate::{Message, blocking};
+
+// 品牌圖已經縮到顯示大小。Handle 只建一次，畫面更新時不用重新上傳
+static HEADER: LazyLock<Handle> =
+    LazyLock::new(|| Handle::from_bytes(include_bytes!("../assets/brand/header.png").as_slice()));
+static HERO: LazyLock<Handle> =
+    LazyLock::new(|| Handle::from_bytes(include_bytes!("../assets/brand/hero.jpg").as_slice()));
+
+/// 標題列的伺服器徽記
+pub fn header<'a>() -> Element<'a, Message> {
+    image(HEADER.clone()).into()
+}
+
+/// 鋪滿視窗的主視覺，超出的部分裁掉，不變形
+pub fn background<'a>() -> Element<'a, Message> {
+    image(HERO.clone())
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .content_fit(ContentFit::Cover)
+        .into()
+}
+
+/// 超過這個數量就整個清掉，之後用到再下載
+const LIMIT: usize = 120;
+
+/// 預覽圖的顯示範圍
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Size {
+    Icon,
+    Gallery,
+}
+
+impl Size {
+    fn pixels(self) -> (u32, u32) {
+        match self {
+            Self::Icon => (64, 64),
+            Self::Gallery => (384, 216),
+        }
+    }
+}
+
+pub type Key = (String, Size);
+/// 寬、高、RGBA
+pub type Pixels = (u32, u32, Vec<u8>);
+
+enum Picture {
+    Loading,
+    Ready(Handle),
+    Failed,
+}
+
+#[derive(Default)]
+pub struct Pictures(HashMap<Key, Picture>);
+
+/// 縮到顯示大小再交給介面，畫面上一比一呈現
+fn decode(bytes: &[u8], size: Size) -> Result<Pixels, String> {
+    let mut reader = ::image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = ::image::Limits::default();
+    // 小檔案可能展開成很大的圖
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(256 << 20);
+    reader.limits(limits);
+    let picture = reader.decode().map_err(|e| e.to_string())?;
+    let (width, height) = size.pixels();
+    let picture = if picture.width() > width || picture.height() > height {
+        picture.resize(width, height, ::image::imageops::FilterType::Lanczos3)
+    } else {
+        picture
+    };
+    let picture = picture.into_rgba8();
+    Ok((picture.width(), picture.height(), picture.into_raw()))
+}
+
+impl Pictures {
+    /// 下載還沒有的圖。失敗過的不重試
+    pub fn load(&mut self, keys: impl IntoIterator<Item = Key>) -> Task<Message> {
+        let keys: Vec<Key> = keys.into_iter().collect();
+        if self.0.len() + keys.len() > LIMIT {
+            self.0.clear();
+        }
+        let Ok(api) = Modrinth::new() else {
+            return Task::none();
+        };
+        Task::batch(keys.into_iter().filter_map(|key| {
+            if self.0.contains_key(&key) {
+                return None;
+            }
+            self.0.insert(key.clone(), Picture::Loading);
+            let (url, size) = key.clone();
+            let api = api.clone();
+            let fetch = async move {
+                let bytes = match size {
+                    Size::Icon => api.icon(url).await?,
+                    Size::Gallery => api.image(url).await?,
+                };
+                blocking(move || decode(&bytes, size)).await
+            };
+            Some(Task::perform(fetch, move |result| {
+                Message::Picture(key.clone(), result)
+            }))
+        }))
+    }
+
+    pub fn loaded(&mut self, key: Key, result: Result<Pixels, String>) {
+        let picture = match result {
+            Ok((width, height, pixels)) => Picture::Ready(Handle::from_rgba(width, height, pixels)),
+            Err(_) => Picture::Failed,
+        };
+        self.0.insert(key, picture);
+    }
+
+    /// 固定大小的框，載入中和失敗時放替代圖示，版面不會跳動
+    pub fn view<'a>(&self, url: Option<&str>, size: Size) -> Element<'a, Message> {
+        let (width, height) = size.pixels();
+        let picture = url.and_then(|url| self.0.get(&(url.to_owned(), size)));
+        let content: Element<_> = match picture {
+            Some(Picture::Ready(handle)) => image(handle.clone()).into(),
+            Some(Picture::Loading) => theme::icon(Icon::Block, 24.0, theme::ink_muted),
+            Some(Picture::Failed) | None => theme::icon(Icon::Alert, 24.0, theme::ink_muted),
+        };
+        container(content)
+            .center_x(width as f32)
+            .center_y(height as f32)
+            .style(theme::well)
+            .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shrinks_to_display_size() {
+        let mut png = Cursor::new(Vec::new());
+        ::image::RgbaImage::new(1000, 500)
+            .write_to(&mut png, ::image::ImageFormat::Png)
+            .unwrap();
+        let (width, height, pixels) = decode(png.get_ref(), Size::Icon).unwrap();
+        assert_eq!((width, height, pixels.len()), (64, 32, 64 * 32 * 4));
+        assert!(decode(b"<svg/>", Size::Icon).is_err());
+    }
+}
