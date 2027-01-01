@@ -300,6 +300,7 @@ mod tests {
             uuid: "0".repeat(32),
             name: "Test".into(),
             access_token: "test-token".into(),
+            remembered: false,
         };
         let child = spawn(&plan.launch, &account, 2).unwrap();
         let pid = child.id().unwrap().to_string();

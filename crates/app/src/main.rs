@@ -49,7 +49,8 @@ enum Versions {
 }
 
 enum Login {
-    SignedOut,
+    SignedOut(Option<String>),
+    Restoring { _task: task::Handle },
     Adding(Box<Adding>),
     SignedIn(Account),
 }
@@ -104,6 +105,8 @@ enum Message {
     CopyCode,
     OpenLink,
     CancelLogin,
+    Restored(Result<Option<Account>, String>),
+    LoggedOut(Result<(), String>),
     Logout,
     Play,
     MemoryPicked(Memory),
@@ -147,13 +150,18 @@ impl App {
             install: Install::Idle,
             memory: Memory(4),
             log: Vec::new(),
-            login: Login::SignedOut,
+            login: Login::SignedOut(None),
             theme: ThemeChoice::System,
             versions: Versions::Loading,
             show_all: false,
             selected: None,
         };
-        (app, fetch())
+        let mut app = app;
+        let (restore, handle) = Task::perform(auth::restore_login(), Message::Restored).abortable();
+        app.login = Login::Restoring {
+            _task: handle.abort_on_drop(),
+        };
+        (app, Task::batch([fetch(), restore]))
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -231,7 +239,23 @@ impl App {
                     let _ = open::that_detached(&code.verification_uri);
                 }
             }
-            Message::CancelLogin | Message::Logout => self.login = Login::SignedOut,
+            Message::CancelLogin => self.login = Login::SignedOut(None),
+            Message::Logout => {
+                self.login = Login::SignedOut(None);
+                return Task::perform(auth::logout(), Message::LoggedOut);
+            }
+            Message::LoggedOut(Ok(())) => {}
+            Message::LoggedOut(Err(error)) => self.login = Login::SignedOut(Some(error)),
+            Message::Restored(result) => {
+                // 使用者可能已經開始手動登入
+                if matches!(self.login, Login::Restoring { .. }) {
+                    self.login = match result {
+                        Ok(Some(account)) => Login::SignedIn(account),
+                        Ok(None) => Login::SignedOut(None),
+                        Err(error) => Login::SignedOut(Some(error)),
+                    };
+                }
+            }
             Message::Play => {
                 if let Some(version) = self.selected_version() {
                     match prepare(version) {
@@ -388,14 +412,24 @@ impl App {
     fn account_view(&self) -> Element<'_, Message> {
         match &self.login {
             Login::SignedIn(account) => row![
-                text(format!("已登入：{}", account.name)).width(Length::Fill),
+                text(if account.remembered {
+                    format!("已登入：{}", account.name)
+                } else {
+                    format!("已登入：{} (無法保存，下次要重新登入)", account.name)
+                })
+                .width(Length::Fill),
                 button("登出").on_press(Message::Logout),
             ]
             .spacing(12)
             .into(),
-            _ => button("新增 Microsoft 帳號")
-                .on_press(Message::Login)
+            Login::Restoring { .. } => text("正在登入").into(),
+            Login::SignedOut(error) => row![button("新增 Microsoft 帳號").on_press(Message::Login)]
+                .push(error.as_deref().map(|e| text(e).width(Length::Fill)))
+                .spacing(12)
+                .align_y(Center)
                 .into(),
+            // 這個狀態由 add_account_view 顯示整個畫面
+            Login::Adding(_) => space().into(),
         }
     }
 

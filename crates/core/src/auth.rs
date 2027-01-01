@@ -14,6 +14,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const CLIENT_ID: &str = "54bc1b93-2e74-4d8c-be1a-af6e4a4c0e8e";
+// offline_access 讓 Microsoft 發更新權杖，重開啟動器不用再登入
+const SCOPE: &str = "XboxLive.signin offline_access";
+const KEYRING_SERVICE: &str = "Twiliun";
+const KEYRING_USER: &str = "microsoft-refresh-token";
 const DEVICE_CODE_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
 const AUTHORIZE_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize";
 const TOKEN_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
@@ -38,6 +42,8 @@ pub struct Account {
     pub uuid: String,
     pub name: String,
     pub access_token: String,
+    /// 更新權杖是否存進系統的憑證管理員
+    pub remembered: bool,
 }
 
 impl fmt::Debug for Account {
@@ -71,7 +77,7 @@ fn field<'a>(body: &'a Value, pointer: &str, step: &str) -> Result<&'a str, Stri
 }
 
 pub async fn request_device_code() -> Result<DeviceCode, String> {
-    let form = [("client_id", CLIENT_ID), ("scope", "XboxLive.signin")];
+    let form = [("client_id", CLIENT_ID), ("scope", SCOPE)];
     let (status, body) = send(client()?.post(DEVICE_CODE_URL).form(&form)).await?;
     if !status.is_success() {
         let reason = body["error_description"].as_str().unwrap_or("未知錯誤");
@@ -95,7 +101,7 @@ pub async fn browser_login(open_url: impl FnOnce(&str)) -> Result<Account, Strin
             ("client_id", CLIENT_ID),
             ("response_type", "code"),
             ("redirect_uri", &redirect_uri),
-            ("scope", "XboxLive.signin"),
+            ("scope", SCOPE),
             ("state", &state),
             ("code_challenge", &challenge(&verifier)),
             ("code_challenge_method", "S256"),
@@ -121,7 +127,7 @@ pub async fn browser_login(open_url: impl FnOnce(&str)) -> Result<Account, Strin
     if !status.is_success() {
         return Err(format!("Microsoft 登入失敗 ({status})"));
     }
-    minecraft_account(&client, field(&body, "/access_token", "Microsoft")?).await
+    sign_in(&client, &body).await
 }
 
 fn random_token() -> Result<String, String> {
@@ -194,8 +200,72 @@ async fn wait_for_code(listener: TcpListener, state: &str) -> Result<String, Str
 /// 等使用者輸入裝置代碼，再換成 Minecraft 帳號。
 pub async fn finish_login(code: DeviceCode) -> Result<Account, String> {
     let client = client()?;
-    let microsoft = wait_for_token(&client, &code).await?;
-    minecraft_account(&client, &microsoft).await
+    let token = wait_for_token(&client, &code).await?;
+    sign_in(&client, &token).await
+}
+
+/// 用上次保存的更新權杖登入。沒有保存或已經失效時回傳 None。
+pub async fn restore_login() -> Result<Option<Account>, String> {
+    let Some(refresh_token) = with_keyring(|entry| match entry.get_secret() {
+        Ok(secret) => Ok(String::from_utf8(secret).ok()),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(error),
+    })
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let client = client()?;
+    let form = [
+        ("client_id", CLIENT_ID),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", &refresh_token),
+        ("scope", SCOPE),
+    ];
+    let (status, body) = send(client.post(TOKEN_URL).form(&form)).await?;
+    if body["error"].as_str() == Some("invalid_grant") {
+        logout().await?;
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(format!("自動登入失敗 ({status})"));
+    }
+    sign_in(&client, &body).await.map(Some)
+}
+
+/// 刪除保存的登入狀態
+pub async fn logout() -> Result<(), String> {
+    with_keyring(|entry| match entry.delete_credential() {
+        Err(keyring::Error::NoEntry) => Ok(()),
+        other => other,
+    })
+    .await
+}
+
+// 憑證管理員的呼叫會卡住執行緒，Linux 版還不能在非同步環境裡直接呼叫
+async fn with_keyring<T: Send + 'static>(
+    action: impl FnOnce(keyring::Entry) -> keyring::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(move || {
+        keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).and_then(action)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("無法使用系統的憑證管理員：{e}"))
+}
+
+async fn sign_in(client: &Client, token: &Value) -> Result<Account, String> {
+    let mut account =
+        minecraft_account(client, field(token, "/access_token", "Microsoft")?).await?;
+    if let Some(refresh_token) = token["refresh_token"].as_str() {
+        let secret = refresh_token.as_bytes().to_vec();
+        // 存不進去仍然可以玩，只是下次要重新登入
+        account.remembered = with_keyring(move |entry| entry.set_secret(&secret))
+            .await
+            .is_ok();
+    }
+    Ok(account)
 }
 
 async fn minecraft_account(client: &Client, microsoft: &str) -> Result<Account, String> {
@@ -254,10 +324,11 @@ async fn minecraft_account(client: &Client, microsoft: &str) -> Result<Account, 
         uuid: field(&profile, "/id", "玩家資料")?.to_owned(),
         name: field(&profile, "/name", "玩家資料")?.to_owned(),
         access_token,
+        remembered: false,
     })
 }
 
-async fn wait_for_token(client: &Client, code: &DeviceCode) -> Result<String, String> {
+async fn wait_for_token(client: &Client, code: &DeviceCode) -> Result<Value, String> {
     let deadline = Instant::now() + Duration::from_secs(code.expires_in);
     let mut interval = code.interval.max(1);
     let form = [
@@ -270,7 +341,7 @@ async fn wait_for_token(client: &Client, code: &DeviceCode) -> Result<String, St
         tokio::time::sleep(Duration::from_secs(interval)).await;
         let (status, body) = send(client.post(TOKEN_URL).form(&form)).await?;
         if status.is_success() {
-            return field(&body, "/access_token", "Microsoft").map(str::to_owned);
+            return Ok(body);
         }
         match body["error"].as_str() {
             Some("authorization_pending") => {}
@@ -332,6 +403,7 @@ mod tests {
             uuid: "u".into(),
             name: "n".into(),
             access_token: "top-secret".into(),
+            remembered: false,
         };
         assert!(!format!("{account:?}").contains("top-secret"));
     }
