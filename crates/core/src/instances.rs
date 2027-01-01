@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::install::safe_join;
+use crate::loader::Loader;
 
 const CONFIG: &str = "instance.json";
 pub const DEFAULT_MEMORY_GB: u32 = 4;
@@ -18,9 +19,11 @@ pub struct Instance {
     pub name: String,
     pub version: String,
     pub memory_gb: u32,
-    /// Fabric Loader 版本，建立時固定下來
     #[serde(default)]
-    pub fabric: Option<String>,
+    pub loader: Option<Loader>,
+    /// 前一版設定檔的欄位，讀取後轉成 loader
+    #[serde(default, skip_serializing)]
+    fabric: Option<String>,
 }
 
 pub fn game_dir(data_dir: &Path, id: &str) -> Result<PathBuf, String> {
@@ -52,9 +55,16 @@ pub fn list(data_dir: &Path) -> Result<Vec<Instance>, String> {
             name: id.clone(),
             version: id.clone(),
             memory_gb: DEFAULT_MEMORY_GB,
+            loader: None,
             fabric: None,
         });
-        instances.push(Instance { id, ..instance });
+        let loader = instance.loader.or(instance.fabric.map(Loader::Fabric));
+        instances.push(Instance {
+            id,
+            loader,
+            fabric: None,
+            ..instance
+        });
     }
     instances.sort_by_key(|i| i.name.to_lowercase());
     Ok(instances)
@@ -91,7 +101,7 @@ pub fn create(
     data_dir: &Path,
     name: &str,
     version: &str,
-    fabric: Option<String>,
+    loader: Option<Loader>,
 ) -> Result<Instance, String> {
     let name = match name.trim() {
         "" => version,
@@ -120,9 +130,10 @@ pub fn create(
         name: name.to_owned(),
         version: version.to_owned(),
         memory_gb: DEFAULT_MEMORY_GB,
-        fabric,
+        loader,
+        fabric: None,
     };
-    if instance.fabric.is_some() {
+    if instance.loader.is_some() {
         fs::create_dir_all(game_dir(data_dir, &instance.id)?.join("mods"))
             .map_err(|e| format!("無法建立 mods 資料夾：{e}"))?;
     }
@@ -158,7 +169,7 @@ mod tests {
     fn create_list_and_adopt() {
         let dir = std::env::temp_dir().join(format!("twiliun-test-{}", std::process::id()));
         let first = create(&dir, "a", "1.0", None).unwrap();
-        let second = create(&dir, "a", "2.0", Some("0.1".into())).unwrap();
+        let second = create(&dir, "a", "2.0", Some(Loader::Fabric("0.1".into()))).unwrap();
         assert_eq!((first.id.as_str(), second.id.as_str()), ("a", "a (2)"));
         fs::create_dir_all(dir.join("instances").join("1.12.2")).unwrap();
 

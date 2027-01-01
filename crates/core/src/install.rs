@@ -11,6 +11,7 @@ use serde::Deserialize;
 use sha1::{Digest, Sha1};
 
 use crate::launch::{Argument, Arguments, Launch, LegacyAssets};
+use crate::loader::{Loader, merge_classpath};
 use crate::versions::Version;
 use crate::{fabric, java};
 
@@ -29,6 +30,8 @@ pub struct Download {
 pub struct Plan {
     pub files: Vec<Download>,
     pub launch: Launch,
+    /// 下載完成後還要執行安裝程式的載入器
+    pub installer: Option<Loader>,
 }
 
 #[derive(Deserialize)]
@@ -65,7 +68,7 @@ struct Remote {
 }
 
 #[derive(Deserialize)]
-struct Library {
+pub(crate) struct Library {
     downloads: LibraryDownloads,
     #[serde(default)]
     rules: Vec<Rule>,
@@ -174,14 +177,14 @@ pub(crate) fn safe_join(base: &Path, relative: &str) -> Result<PathBuf, String> 
     }
 }
 
-struct Libraries {
-    files: Vec<Download>,
-    classpath: Vec<PathBuf>,
+pub(crate) struct Libraries {
+    pub files: Vec<Download>,
+    pub classpath: Vec<PathBuf>,
     /// 舊版本要解壓縮的原生函式庫
     natives: Vec<PathBuf>,
 }
 
-fn library_files(libraries: Vec<Library>, root: &Path) -> Result<Libraries, String> {
+pub(crate) fn library_files(libraries: Vec<Library>, root: &Path) -> Result<Libraries, String> {
     let mut result = Libraries {
         files: Vec::new(),
         classpath: Vec::new(),
@@ -210,12 +213,15 @@ fn library_files(libraries: Vec<Library>, root: &Path) -> Result<Libraries, Stri
             } else {
                 result.classpath.push(path.clone());
             }
-            result.files.push(Download {
-                path,
-                url: remote.url,
-                sha1: remote.sha1,
-                executable: false,
-            });
+            // 網址空白代表檔案由安裝程式產生
+            if !remote.url.is_empty() {
+                result.files.push(Download {
+                    path,
+                    url: remote.url,
+                    sha1: remote.sha1,
+                    executable: false,
+                });
+            }
         }
     }
     Ok(result)
@@ -227,7 +233,7 @@ pub async fn plan(
     version: Version,
     dir: PathBuf,
     game_dir: PathBuf,
-    fabric_loader: Option<String>,
+    loader: Option<Loader>,
 ) -> Result<Plan, String> {
     let version_dir = safe_join(&dir.join("versions"), &version.id)?;
     let json = Download {
@@ -302,14 +308,18 @@ pub async fn plan(
     let mut main_class = file.main_class;
     let mut loader_jvm = Vec::new();
     let mut loader_game = Vec::new();
-    if let Some(loader) = fabric_loader {
-        let fabric = fabric::plan(&client, &version.id, &loader, &dir.join("libraries")).await?;
-        files.extend(fabric.files);
-        // 放在前面，同名的類別以 loader 附的版本為準
-        classpath.splice(0..0, fabric.classpath);
-        main_class = fabric.main_class;
-        loader_jvm = fabric.jvm;
-        loader_game = fabric.game;
+    let mut installer = None;
+    match loader {
+        Some(Loader::Fabric(loader)) => {
+            let libraries = dir.join("libraries");
+            let fabric = fabric::plan(&client, &version.id, &loader, &libraries).await?;
+            files.extend(fabric.files);
+            classpath = merge_classpath(fabric.classpath, classpath);
+            main_class = fabric.main_class;
+            loader_jvm = fabric.jvm;
+            loader_game = fabric.game;
+        }
+        other => installer = other,
     }
 
     // 不同資源可能是同一個檔案，重複下載會互相覆寫
@@ -342,6 +352,7 @@ pub async fn plan(
     };
 
     Ok(Plan {
+        installer,
         files,
         launch: Launch {
             java: java.executable,
@@ -378,6 +389,29 @@ pub fn download_all(
             }
         })
         .buffer_unordered(PARALLEL)
+}
+
+pub(crate) async fn download_all_now(client: &Client, files: Vec<Download>) -> Result<(), String> {
+    let mut results = download_all(client.clone(), files).boxed();
+    while let Some(result) = results.next().await {
+        result?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn fetch_text(client: &Client, url: &str) -> Result<String, String> {
+    if !url.starts_with("https://") {
+        return Err("網址不是 https".to_owned());
+    }
+    client
+        .get(url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| e.to_string())?
+        .text()
+        .await
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) async fn fetch_json<T: for<'de> Deserialize<'de>>(

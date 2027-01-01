@@ -9,10 +9,10 @@ use iced::widget::{
 };
 use iced::{Center, Color, Element, Font, Length, Task, Theme, clipboard, task};
 use twiliun_core::auth::{self, Account, DeviceCode};
-use twiliun_core::fabric;
 use twiliun_core::install::{self, Plan};
 use twiliun_core::instances::{self, Instance};
 use twiliun_core::launch::{self, GameEvent, Launch};
+use twiliun_core::loader::{self, Kind, Loader};
 use twiliun_core::versions::{self, Version};
 
 fn main() -> iced::Result {
@@ -75,6 +75,10 @@ enum Install {
         done: usize,
         total: usize,
         launch: Box<Launch>,
+        installer: Option<Loader>,
+        _task: task::Handle,
+    },
+    InstallingLoader {
         _task: task::Handle,
     },
     Running,
@@ -90,8 +94,8 @@ struct App {
     playing: Option<Instance>,
     /// Some 代表正在新增實例，內容是名稱
     new_name: Option<String>,
-    new_fabric: bool,
-    /// 正在查詢 Fabric Loader 版本
+    new_loader: LoaderChoice,
+    /// 正在查詢載入器版本
     creating: bool,
     confirm_delete: bool,
     notice: Option<String>,
@@ -126,11 +130,12 @@ enum Message {
     NewInstance,
     NameChanged(String),
     CreateInstance,
-    UseFabric(bool),
+    LoaderPicked(LoaderChoice),
     LoaderFound {
         version: String,
-        loader: Result<String, String>,
+        loader: Result<Loader, String>,
     },
+    LoaderInstalled(Result<Box<Launch>, String>),
     CancelCreate,
     OpenFolder,
     AskDelete,
@@ -144,6 +149,27 @@ enum Message {
 }
 
 const LOG_LINES: usize = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LoaderChoice(Option<Kind>);
+
+impl LoaderChoice {
+    const ALL: [Self; 4] = [
+        Self(None),
+        Self(Some(Kind::ALL[0])),
+        Self(Some(Kind::ALL[1])),
+        Self(Some(Kind::ALL[2])),
+    ];
+}
+
+impl fmt::Display for LoaderChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(kind) => kind.fmt(f),
+            None => f.write_str("不裝模組載入器"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Memory(u32);
@@ -166,7 +192,7 @@ fn prepare(version: Version, instance: &Instance) -> Result<Task<Message>, Strin
         version,
         dir,
         game_dir,
-        instance.fabric.clone(),
+        instance.loader.clone(),
     );
     let plan = async move { plan.await.map(Box::new) };
     Ok(Task::perform(plan, Message::Planned))
@@ -186,7 +212,7 @@ impl App {
             instance: None,
             playing: None,
             new_name: None,
-            new_fabric: false,
+            new_loader: LoaderChoice(None),
             creating: false,
             confirm_delete: false,
             notice: None,
@@ -331,6 +357,7 @@ impl App {
                         done: 0,
                         total,
                         launch: Box::new(plan.launch),
+                        installer: plan.installer,
                         _task: handle.abort_on_drop(),
                     };
                     return task;
@@ -342,13 +369,17 @@ impl App {
                     done,
                     total,
                     launch,
+                    installer,
                     ..
                 } = &mut self.install
                 {
                     *done += 1;
                     if done == total {
                         let launch = launch.clone();
-                        return self.start_game(&launch);
+                        let Some(loader) = installer.take() else {
+                            return self.start_game(&launch);
+                        };
+                        return self.install_loader(*launch, loader);
                     }
                 }
             }
@@ -372,33 +403,42 @@ impl App {
             Message::NewInstance => {
                 self.new_name = Some(String::new());
                 self.selected = None;
-                self.new_fabric = false;
+                self.new_loader = LoaderChoice(None);
                 self.creating = false;
                 self.notice = None;
                 self.confirm_delete = false;
             }
             Message::NameChanged(name) => self.new_name = Some(name),
             Message::CancelCreate => self.new_name = None,
-            Message::UseFabric(use_fabric) => self.new_fabric = use_fabric,
+            Message::LoaderPicked(choice) => self.new_loader = choice,
             Message::CreateInstance => {
                 let Some(version) = self.selected.clone() else {
                     return Task::none();
                 };
                 self.notice = None;
-                if !self.new_fabric {
+                let LoaderChoice(Some(kind)) = self.new_loader else {
                     self.create_instance(&version, None);
                     return Task::none();
-                }
+                };
                 match install::client() {
                     Ok(client) => {
                         self.creating = true;
-                        let lookup = fabric::latest_loader(client, version.clone());
+                        let lookup = loader::latest(client, kind, version.clone());
                         return Task::perform(lookup, move |loader| Message::LoaderFound {
                             version: version.clone(),
                             loader,
                         });
                     }
                     Err(error) => self.notice = Some(error),
+                }
+            }
+            Message::LoaderInstalled(result) => {
+                // 取消後才到的結果忽略
+                if matches!(self.install, Install::InstallingLoader { .. }) {
+                    match result {
+                        Ok(launch) => return self.start_game(&launch),
+                        Err(error) => self.install = Install::Failed(error),
+                    }
                 }
             }
             Message::LoaderFound { version, loader } => {
@@ -463,7 +503,25 @@ impl App {
         }
     }
 
-    fn create_instance(&mut self, version: &str, loader: Option<String>) {
+    fn install_loader(&mut self, launch: Launch, loader: Loader) -> Task<Message> {
+        match install::client() {
+            Ok(client) => {
+                let install = loader::install(client, launch, loader);
+                let install = async move { install.await.map(Box::new) };
+                let (task, handle) = Task::perform(install, Message::LoaderInstalled).abortable();
+                self.install = Install::InstallingLoader {
+                    _task: handle.abort_on_drop(),
+                };
+                task
+            }
+            Err(error) => {
+                self.install = Install::Failed(error);
+                Task::none()
+            }
+        }
+    }
+
+    fn create_instance(&mut self, version: &str, loader: Option<Loader>) {
         let Some(name) = &self.new_name else {
             return;
         };
@@ -493,7 +551,10 @@ impl App {
     fn busy(&self) -> bool {
         matches!(
             self.install,
-            Install::Preparing { .. } | Install::Downloading { .. } | Install::Running
+            Install::Preparing { .. }
+                | Install::Downloading { .. }
+                | Install::InstallingLoader { .. }
+                | Install::Running
         )
     }
 
@@ -554,6 +615,13 @@ impl App {
             Install::Finished(message) | Install::Failed(message) => {
                 button_row(message.clone()).into()
             }
+            Install::InstallingLoader { .. } => row![
+                text("正在安裝模組載入器，第一次需要幾分鐘").width(Length::Fill),
+                cancel()
+            ]
+            .spacing(12)
+            .align_y(Center)
+            .into(),
             Install::Preparing { .. } => {
                 row![text("正在讀取版本資訊").width(Length::Fill), cancel()]
                     .spacing(12)
@@ -651,8 +719,8 @@ impl App {
             };
             button(row![
                 text(&instance.name).width(Length::Fill),
-                text(match instance.fabric {
-                    Some(_) => format!("{} Fabric", instance.version),
+                text(match &instance.loader {
+                    Some(loader) => format!("{} {}", instance.version, loader.kind()),
                     None => instance.version.clone(),
                 }),
             ])
@@ -745,9 +813,11 @@ impl App {
             text_input("實例名稱，留空就用版本號", name).on_input(Message::NameChanged),
             versions,
             row![
-                checkbox(self.new_fabric)
-                    .label("安裝 Fabric")
-                    .on_toggle(Message::UseFabric),
+                pick_list(
+                    LoaderChoice::ALL,
+                    Some(self.new_loader),
+                    Message::LoaderPicked
+                ),
                 space().width(Length::Fill),
                 button("取消")
                     .style(button::secondary)

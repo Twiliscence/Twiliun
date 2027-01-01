@@ -290,20 +290,33 @@ mod tests {
         let manifest = crate::versions::fetch_manifest().await.unwrap();
         let version = manifest.versions.into_iter().find(|v| v.id == id).unwrap();
         let game_dir = dir.join("instances").join(&id);
-        let loader = match std::env::var("TWILIUN_TEST_FABRIC") {
-            Ok(_) => Some(
-                crate::fabric::latest_loader(client.clone(), id.clone())
-                    .await
-                    .unwrap(),
-            ),
+        use crate::loader::{self, Kind};
+        let loader = match std::env::var("TWILIUN_TEST_LOADER") {
+            Ok(name) => {
+                let kind = Kind::ALL
+                    .into_iter()
+                    .find(|k| k.to_string() == name)
+                    .unwrap();
+                Some(
+                    loader::latest(client.clone(), kind, id.clone())
+                        .await
+                        .unwrap(),
+                )
+            }
             Err(_) => None,
         };
         let plan = install::plan(client.clone(), version, dir, game_dir, loader)
             .await
             .unwrap();
-        let mut results = install::download_all(client, plan.files).boxed();
+        let mut results = install::download_all(client.clone(), plan.files).boxed();
         while let Some(result) = results.next().await {
             result.unwrap();
+        }
+
+        let mut launch = plan.launch;
+        if let Some(loader) = plan.installer {
+            println!("{loader:?}");
+            launch = loader::install(client, launch, loader).await.unwrap();
         }
 
         // 假的權杖：只確認遊戲開得起來，不能登入伺服器
@@ -313,7 +326,7 @@ mod tests {
             access_token: "test-token".into(),
             remembered: false,
         };
-        let child = spawn(&plan.launch, &account, 2).unwrap();
+        let child = spawn(&launch, &account, 2).unwrap();
         let pid = child.id().unwrap().to_string();
         let mut events = events(child, &account).boxed();
         let mut seen = Vec::new();
