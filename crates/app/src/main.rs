@@ -4,10 +4,12 @@
 use std::fmt;
 
 use iced::widget::{
-    button, checkbox, column, container, pick_list, qr_code, row, rule, scrollable, space, text,
+    button, checkbox, column, container, pick_list, progress_bar, qr_code, row, rule, scrollable,
+    space, text,
 };
 use iced::{Center, Color, Element, Font, Length, Task, Theme, clipboard, task};
 use twiliun_core::auth::{self, Account, DeviceCode};
+use twiliun_core::install::{self, Download};
 use twiliun_core::versions::{self, Version};
 
 fn main() -> iced::Result {
@@ -60,7 +62,22 @@ struct Adding {
     error: Option<String>,
 }
 
+enum Install {
+    Idle,
+    Preparing {
+        _task: task::Handle,
+    },
+    Downloading {
+        done: usize,
+        total: usize,
+        _task: task::Handle,
+    },
+    Finished(String),
+    Failed(String),
+}
+
 struct App {
+    install: Install,
     login: Login,
     theme: ThemeChoice,
     versions: Versions,
@@ -83,6 +100,15 @@ enum Message {
     OpenLink,
     CancelLogin,
     Logout,
+    Install,
+    Planned(Result<Vec<Download>, String>),
+    Downloaded(Result<(), String>),
+    CancelInstall,
+}
+
+fn prepare(version: Version) -> Result<Task<Message>, String> {
+    let plan = install::plan(install::client()?, version, install::data_dir()?);
+    Ok(Task::perform(plan, Message::Planned))
 }
 
 fn fetch() -> Task<Message> {
@@ -94,6 +120,7 @@ fn fetch() -> Task<Message> {
 impl App {
     fn new() -> (Self, Task<Message>) {
         let app = Self {
+            install: Install::Idle,
             login: Login::SignedOut,
             theme: ThemeChoice::System,
             versions: Versions::Loading,
@@ -179,6 +206,48 @@ impl App {
                 }
             }
             Message::CancelLogin | Message::Logout => self.login = Login::SignedOut,
+            Message::Install => {
+                if let Some(version) = self.selected_version() {
+                    match prepare(version) {
+                        Ok(task) => {
+                            let (task, handle) = task.abortable();
+                            self.install = Install::Preparing {
+                                _task: handle.abort_on_drop(),
+                            };
+                            return task;
+                        }
+                        Err(error) => self.install = Install::Failed(error),
+                    }
+                }
+            }
+            Message::Planned(Ok(files)) => match install::client() {
+                Ok(client) => {
+                    let total = files.len();
+                    let (task, handle) =
+                        Task::run(install::download_all(client, files), Message::Downloaded)
+                            .abortable();
+                    self.install = Install::Downloading {
+                        done: 0,
+                        total,
+                        _task: handle.abort_on_drop(),
+                    };
+                    return task;
+                }
+                Err(error) => self.install = Install::Failed(error),
+            },
+            Message::Downloaded(Ok(())) => {
+                if let Install::Downloading { done, total, .. } = &mut self.install {
+                    *done += 1;
+                    if done == total {
+                        self.install = Install::Finished(format!("下載完成，共 {total} 個檔案"));
+                    }
+                }
+            }
+            // 第一個錯誤就停止，已下載的檔案保留，重試時跳過
+            Message::Planned(Err(error)) | Message::Downloaded(Err(error)) => {
+                self.install = Install::Failed(error);
+            }
+            Message::CancelInstall => self.install = Install::Idle,
         }
         Task::none()
     }
@@ -189,6 +258,51 @@ impl App {
             ThemeChoice::System => None,
             ThemeChoice::Light => Some(Theme::Light),
             ThemeChoice::Dark => Some(Theme::Dark),
+        }
+    }
+
+    fn selected_version(&self) -> Option<Version> {
+        let Versions::Loaded(list) = &self.versions else {
+            return None;
+        };
+        list.iter()
+            .find(|v| Some(&v.id) == self.selected.as_ref())
+            .cloned()
+    }
+
+    fn install_view(&self) -> Element<'_, Message> {
+        let button_row = |status: String| {
+            let label = match &self.selected {
+                Some(id) => format!("下載 {id}"),
+                None => "先選一個版本".to_owned(),
+            };
+            let download = button(text(label))
+                .on_press_maybe(self.selected.as_ref().map(|_| Message::Install));
+            row![text(status).width(Length::Fill), download]
+                .spacing(12)
+                .align_y(Center)
+        };
+        let cancel = || button("取消").on_press(Message::CancelInstall);
+
+        match &self.install {
+            Install::Idle => button_row(String::new()).into(),
+            Install::Finished(message) | Install::Failed(message) => {
+                button_row(message.clone()).into()
+            }
+            Install::Preparing { .. } => {
+                row![text("正在讀取版本資訊").width(Length::Fill), cancel()]
+                    .spacing(12)
+                    .align_y(Center)
+                    .into()
+            }
+            Install::Downloading { done, total, .. } => row![
+                progress_bar(0.0..=*total as f32, *done as f32),
+                text(format!("{done} / {total}")),
+                cancel(),
+            ]
+            .spacing(12)
+            .align_y(Center)
+            .into(),
         }
     }
 
@@ -253,7 +367,7 @@ impl App {
             }
         };
 
-        container(column![header, self.account_view(), body].spacing(16))
+        container(column![header, self.account_view(), body, self.install_view()].spacing(16))
             .padding(20)
             .into()
     }
