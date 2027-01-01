@@ -57,6 +57,7 @@ impl fmt::Debug for Account {
 
 fn client() -> Result<Client, String> {
     Client::builder()
+        .https_only(true)
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())

@@ -26,6 +26,7 @@ impl Version {
 
 pub async fn fetch_manifest() -> Result<Manifest, reqwest::Error> {
     reqwest::Client::builder()
+        .https_only(true)
         .timeout(Duration::from_secs(20))
         .build()?
         .get(MANIFEST_URL)

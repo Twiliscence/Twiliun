@@ -51,6 +51,15 @@ fn parse(json: &str) -> Result<Pack, String> {
     if let Some(bad) = pack.mods.iter().find(|m| !valid_mod_name(&m.file)) {
         return Err(format!("模組檔名無效：{}", bad.file));
     }
+    // Windows 的檔名不分大小寫
+    let mut names = std::collections::HashSet::new();
+    if let Some(twice) = pack
+        .mods
+        .iter()
+        .find(|m| !names.insert(m.file.to_lowercase()))
+    {
+        return Err(format!("模組檔名重複：{}", twice.file));
+    }
     if let Some(server) = &pack.server
         && (server.is_empty() || server.starts_with('-') || server.contains(char::is_whitespace))
     {
@@ -155,6 +164,13 @@ mod tests {
             assert!(!valid_mod_name(bad), "{bad}");
         }
         assert!(parse(r#"{"name":"n","minecraft":"1","server":"--demo"}"#).is_err());
+        let same = r#"{"file":"a.jar","url":"u","sha1":"s"},{"file":"A.jar","url":"u","sha1":"s"}"#;
+        assert!(
+            parse(&format!(
+                r#"{{"name":"n","minecraft":"1","mods":[{same}]}}"#
+            ))
+            .is_err()
+        );
     }
 
     // 需要網路，手動執行：TWILIUN_TEST_DIR=<資料夾> cargo test -p twiliun-core syncs_the_example -- --ignored

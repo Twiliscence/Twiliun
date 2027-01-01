@@ -72,6 +72,7 @@ async fn get_json<T: DeserializeOwned>(client: &Client, url: &str) -> Result<T, 
 /// 版本號會放進網址和路徑，只接受常見字元
 pub(crate) fn checked(version: &str) -> Result<&str, String> {
     let ok = !version.is_empty()
+        && !version.contains("..")
         && version
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || ".-_+".contains(c));
@@ -171,5 +172,6 @@ mod tests {
         );
         assert_eq!(maven_path("a:b"), None);
         assert!(checked("../x").is_err());
+        assert!(checked("..").is_err());
     }
 }

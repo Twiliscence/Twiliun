@@ -131,6 +131,7 @@ pub fn data_dir() -> Result<PathBuf, String> {
 
 pub fn client() -> Result<Client, String> {
     Client::builder()
+        .https_only(true)
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(30))
         .build()
