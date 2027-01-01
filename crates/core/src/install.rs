@@ -1,4 +1,4 @@
-//! Vanilla 版本下載。每個檔案都比對 SHA-1，已經正確的檔案跳過，
+//! Vanilla 版本和 Java 執行環境下載。每個檔案都比對 SHA-1，已經正確的檔案跳過，
 //! 所以重新執行一次就是修復。
 
 use std::collections::HashMap;
@@ -10,6 +10,8 @@ use reqwest::Client;
 use serde::Deserialize;
 use sha1::{Digest, Sha1};
 
+use crate::java;
+use crate::launch::{Argument, Arguments, Launch, LegacyAssets};
 use crate::versions::Version;
 
 const RESOURCES_URL: &str = "https://resources.download.minecraft.net";
@@ -17,9 +19,16 @@ const PARALLEL: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct Download {
-    url: String,
-    sha1: String,
-    path: PathBuf,
+    pub(crate) url: String,
+    pub(crate) sha1: String,
+    pub(crate) path: PathBuf,
+    pub(crate) executable: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Plan {
+    pub files: Vec<Download>,
+    pub launch: Launch,
 }
 
 #[derive(Deserialize)]
@@ -29,6 +38,15 @@ struct VersionFile {
     downloads: ClientDownload,
     libraries: Vec<Library>,
     logging: Option<Logging>,
+    main_class: String,
+    arguments: Option<Arguments>,
+    minecraft_arguments: Option<String>,
+    java_version: Option<JavaVersion>,
+}
+
+#[derive(Deserialize)]
+struct JavaVersion {
+    component: String,
 }
 
 #[derive(Deserialize)]
@@ -63,13 +81,15 @@ struct LibraryDownloads {
     classifiers: HashMap<String, Remote>,
 }
 
-#[derive(Deserialize)]
-struct Rule {
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct Rule {
     action: String,
     os: Option<OsRule>,
+    /// 試玩版、自訂解析度這類條件，啟動器都沒有開啟
+    features: Option<serde_json::Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct OsRule {
     name: Option<String>,
     arch: Option<String>,
@@ -82,12 +102,17 @@ struct Logging {
 
 #[derive(Deserialize)]
 struct LoggingClient {
+    argument: String,
     file: Remote,
 }
 
 #[derive(Deserialize)]
 struct AssetIndex {
     objects: HashMap<String, Asset>,
+    #[serde(default, rename = "virtual")]
+    is_virtual: bool,
+    #[serde(default)]
+    map_to_resources: bool,
 }
 
 #[derive(Deserialize)]
@@ -110,23 +135,24 @@ pub fn client() -> Result<Client, String> {
 }
 
 /// Mojang 的系統名稱
-fn os_name() -> &'static str {
+pub(crate) fn os_name() -> &'static str {
     match std::env::consts::OS {
         "macos" => "osx",
         other => other,
     }
 }
 
-fn allowed(rules: &[Rule]) -> bool {
+pub(crate) fn allowed(rules: &[Rule]) -> bool {
     let mut allowed = rules.is_empty();
     for rule in rules {
-        let matches = rule.os.as_ref().is_none_or(|os| {
-            os.name.as_deref().is_none_or(|name| name == os_name())
-                && os
-                    .arch
-                    .as_deref()
-                    .is_none_or(|arch| arch == std::env::consts::ARCH)
-        });
+        let matches = rule.features.is_none()
+            && rule.os.as_ref().is_none_or(|os| {
+                os.name.as_deref().is_none_or(|name| name == os_name())
+                    && os
+                        .arch
+                        .as_deref()
+                        .is_none_or(|arch| arch == std::env::consts::ARCH)
+            });
         if matches {
             allowed = rule.action == "allow";
         }
@@ -135,7 +161,7 @@ fn allowed(rules: &[Rule]) -> bool {
 }
 
 /// 路徑來自網路上的 JSON，不可以跳出資料夾
-fn safe_join(base: &Path, relative: &str) -> Result<PathBuf, String> {
+pub(crate) fn safe_join(base: &Path, relative: &str) -> Result<PathBuf, String> {
     let path = Path::new(relative);
     let safe = !relative.is_empty()
         && !relative.contains('\\')
@@ -148,8 +174,19 @@ fn safe_join(base: &Path, relative: &str) -> Result<PathBuf, String> {
     }
 }
 
-fn library_files(libraries: Vec<Library>, root: &Path) -> Result<Vec<Download>, String> {
-    let mut files = Vec::new();
+struct Libraries {
+    files: Vec<Download>,
+    classpath: Vec<PathBuf>,
+    /// 舊版本要解壓縮的原生函式庫
+    natives: Vec<PathBuf>,
+}
+
+fn library_files(libraries: Vec<Library>, root: &Path) -> Result<Libraries, String> {
+    let mut result = Libraries {
+        files: Vec::new(),
+        classpath: Vec::new(),
+        natives: Vec::new(),
+    };
     let bits = if cfg!(target_pointer_width = "64") {
         "64"
     } else {
@@ -165,68 +202,140 @@ fn library_files(libraries: Vec<Library>, root: &Path) -> Result<Vec<Download>, 
                 .classifiers
                 .remove(&key.replace("${arch}", bits))
         });
-        for remote in library.downloads.artifact.into_iter().chain(native) {
-            files.push(Download {
-                path: safe_join(root, &remote.path)?,
+        let artifact = library.downloads.artifact.map(|remote| (remote, false));
+        for (remote, is_native) in artifact.into_iter().chain(native.map(|r| (r, true))) {
+            let path = safe_join(root, &remote.path)?;
+            if is_native {
+                result.natives.push(path.clone());
+            } else {
+                result.classpath.push(path.clone());
+            }
+            result.files.push(Download {
+                path,
                 url: remote.url,
                 sha1: remote.sha1,
+                executable: false,
             });
         }
     }
-    Ok(files)
+    Ok(result)
 }
 
-/// 下載版本檔和資源索引，回傳這個版本需要的所有檔案。
-pub async fn plan(client: Client, version: Version, dir: PathBuf) -> Result<Vec<Download>, String> {
+/// 下載版本檔、資源索引和 Java 清單，回傳需要的檔案和啟動方式。
+pub async fn plan(client: Client, version: Version, dir: PathBuf) -> Result<Plan, String> {
     let version_dir = safe_join(&dir.join("versions"), &version.id)?;
     let json = Download {
         url: version.url,
         sha1: version.sha1,
         path: version_dir.join(format!("{}.json", version.id)),
+        executable: false,
     };
     let file: VersionFile = fetch_json(&client, &json).await?;
 
     let assets = dir.join("assets");
+    let index_id = file.asset_index.id;
     let index = Download {
-        path: safe_join(
-            &assets.join("indexes"),
-            &format!("{}.json", file.asset_index.id),
-        )?,
+        path: safe_join(&assets.join("indexes"), &format!("{index_id}.json"))?,
         url: file.asset_index.url,
         sha1: file.asset_index.sha1,
+        executable: false,
     };
     let index: AssetIndex = fetch_json(&client, &index).await?;
 
-    let mut files = library_files(file.libraries, &dir.join("libraries"))?;
+    let libraries = library_files(file.libraries, &dir.join("libraries"))?;
+    let mut files = libraries.files;
+    let jar = version_dir.join(format!("{}.jar", version.id));
     files.push(Download {
         url: file.downloads.client.url,
         sha1: file.downloads.client.sha1,
-        path: version_dir.join(format!("{}.jar", version.id)),
+        path: jar.clone(),
+        executable: false,
     });
+    let mut classpath = libraries.classpath;
+    classpath.push(jar);
+
+    let mut log_argument = None;
     if let Some(log) = file.logging.and_then(|l| l.client) {
+        let path = safe_join(&assets.join("log_configs"), &log.file.id)?;
+        log_argument = Some(log.argument.replace("${path}", &path.to_string_lossy()));
         files.push(Download {
-            path: safe_join(&assets.join("log_configs"), &log.file.id)?,
+            path,
             url: log.file.url,
             sha1: log.file.sha1,
+            executable: false,
         });
     }
-    for asset in index.objects.into_values() {
+
+    let mut named_assets = Vec::new();
+    let keep_names = index.is_virtual || index.map_to_resources;
+    for (name, asset) in index.objects {
         // 雜湊值同時是檔名和網址，先確認格式
         if asset.hash.len() != 40 || !asset.hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("資源索引裡有無效的雜湊值".to_owned());
         }
-        let name = format!("{}/{}", &asset.hash[..2], asset.hash);
+        let relative = format!("{}/{}", &asset.hash[..2], asset.hash);
+        let path = assets.join("objects").join(&relative);
+        if keep_names {
+            named_assets.push((name, path.clone()));
+        }
         files.push(Download {
-            url: format!("{RESOURCES_URL}/{name}"),
-            path: assets.join("objects").join(name),
+            url: format!("{RESOURCES_URL}/{relative}"),
+            path,
             sha1: asset.hash,
+            executable: false,
         });
     }
+
+    // 沒有指定 Java 版本的舊版本用 Java 8
+    let component = file
+        .java_version
+        .map_or_else(|| "jre-legacy".to_owned(), |j| j.component);
+    let java = java::plan(&client, &component, &dir).await?;
+    files.extend(java.files);
 
     // 不同資源可能是同一個檔案，重複下載會互相覆寫
     files.sort_by(|a, b| a.path.cmp(&b.path));
     files.dedup_by(|a, b| a.path == b.path);
-    Ok(files)
+
+    let game_dir = safe_join(&dir.join("instances"), &version.id)?;
+    let legacy_assets = keep_names.then(|| LegacyAssets {
+        target: if index.map_to_resources {
+            game_dir.join("resources")
+        } else {
+            assets.join("virtual").join("legacy")
+        },
+        files: named_assets,
+    });
+    let arguments = file.arguments.unwrap_or_else(|| {
+        Arguments::legacy(file.minecraft_arguments.as_deref().unwrap_or_default())
+    });
+    let arguments = Arguments {
+        jvm: log_argument
+            .map(Argument::Plain)
+            .into_iter()
+            .chain(arguments.jvm)
+            .collect(),
+        game: arguments.game,
+    };
+
+    Ok(Plan {
+        files,
+        launch: Launch {
+            java: java.executable,
+            main_class: file.main_class,
+            arguments,
+            classpath,
+            natives: libraries.natives,
+            natives_dir: version_dir.join("natives"),
+            libraries_dir: dir.join("libraries"),
+            assets_dir: assets,
+            asset_index: index_id,
+            legacy_assets,
+            game_dir,
+            version: version.id,
+            version_type: version.kind,
+        },
+    })
 }
 
 /// 同時下載多個檔案，每完成一個送出一筆結果。
@@ -237,12 +346,18 @@ pub fn download_all(
     stream::iter(files)
         .map(move |file| {
             let client = client.clone();
-            async move { fetch(&client, &file).await.map(drop) }
+            async move {
+                fetch(&client, &file).await?;
+                if file.executable {
+                    make_executable(&file.path).await?;
+                }
+                Ok(())
+            }
         })
         .buffer_unordered(PARALLEL)
 }
 
-async fn fetch_json<T: for<'de> Deserialize<'de>>(
+pub(crate) async fn fetch_json<T: for<'de> Deserialize<'de>>(
     client: &Client,
     file: &Download,
 ) -> Result<T, String> {
@@ -256,6 +371,19 @@ fn matches_sha1(bytes: &[u8], expected: &str) -> bool {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     actual.eq_ignore_ascii_case(expected)
+}
+
+#[cfg(unix)]
+async fn make_executable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(unix))]
+async fn make_executable(_path: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 /// 回傳檔案內容。本機檔案雜湊值正確就不重新下載。
@@ -315,6 +443,7 @@ mod tests {
     fn rule(action: &str, os: Option<&str>) -> Rule {
         Rule {
             action: action.to_owned(),
+            features: None,
             os: os.map(|name| OsRule {
                 name: Some(name.to_owned()),
                 arch: None,
@@ -364,7 +493,7 @@ mod tests {
         let client = client().unwrap();
         let manifest = crate::versions::fetch_manifest().await.unwrap();
         let version = manifest.versions.into_iter().find(|v| v.id == id).unwrap();
-        let files = plan(client.clone(), version, dir).await.unwrap();
+        let files = plan(client.clone(), version, dir).await.unwrap().files;
         println!("{} 個檔案", files.len());
         let mut results = download_all(client, files.clone()).boxed();
         while let Some(result) = results.next().await {

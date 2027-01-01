@@ -9,7 +9,8 @@ use iced::widget::{
 };
 use iced::{Center, Color, Element, Font, Length, Task, Theme, clipboard, task};
 use twiliun_core::auth::{self, Account, DeviceCode};
-use twiliun_core::install::{self, Download};
+use twiliun_core::install::{self, Plan};
+use twiliun_core::launch::{self, GameEvent, Launch};
 use twiliun_core::versions::{self, Version};
 
 fn main() -> iced::Result {
@@ -70,14 +71,18 @@ enum Install {
     Downloading {
         done: usize,
         total: usize,
+        launch: Box<Launch>,
         _task: task::Handle,
     },
+    Running,
     Finished(String),
     Failed(String),
 }
 
 struct App {
     install: Install,
+    memory: Memory,
+    log: Vec<String>,
     login: Login,
     theme: ThemeChoice,
     versions: Versions,
@@ -100,14 +105,33 @@ enum Message {
     OpenLink,
     CancelLogin,
     Logout,
-    Install,
-    Planned(Result<Vec<Download>, String>),
+    Play,
+    MemoryPicked(Memory),
+    Game(GameEvent),
+    CloseLog,
+    Planned(Result<Box<Plan>, String>),
     Downloaded(Result<(), String>),
     CancelInstall,
 }
 
+const LOG_LINES: usize = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Memory(u32);
+
+impl Memory {
+    const ALL: [Self; 4] = [Self(2), Self(4), Self(6), Self(8)];
+}
+
+impl fmt::Display for Memory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} GB", self.0)
+    }
+}
+
 fn prepare(version: Version) -> Result<Task<Message>, String> {
     let plan = install::plan(install::client()?, version, install::data_dir()?);
+    let plan = async move { plan.await.map(Box::new) };
     Ok(Task::perform(plan, Message::Planned))
 }
 
@@ -121,6 +145,8 @@ impl App {
     fn new() -> (Self, Task<Message>) {
         let app = Self {
             install: Install::Idle,
+            memory: Memory(4),
+            log: Vec::new(),
             login: Login::SignedOut,
             theme: ThemeChoice::System,
             versions: Versions::Loading,
@@ -206,7 +232,7 @@ impl App {
                 }
             }
             Message::CancelLogin | Message::Logout => self.login = Login::SignedOut,
-            Message::Install => {
+            Message::Play => {
                 if let Some(version) = self.selected_version() {
                     match prepare(version) {
                         Ok(task) => {
@@ -220,15 +246,18 @@ impl App {
                     }
                 }
             }
-            Message::Planned(Ok(files)) => match install::client() {
+            Message::Planned(Ok(plan)) => match install::client() {
                 Ok(client) => {
-                    let total = files.len();
-                    let (task, handle) =
-                        Task::run(install::download_all(client, files), Message::Downloaded)
-                            .abortable();
+                    let total = plan.files.len();
+                    let (task, handle) = Task::run(
+                        install::download_all(client, plan.files),
+                        Message::Downloaded,
+                    )
+                    .abortable();
                     self.install = Install::Downloading {
                         done: 0,
                         total,
+                        launch: Box::new(plan.launch),
                         _task: handle.abort_on_drop(),
                     };
                     return task;
@@ -236,10 +265,17 @@ impl App {
                 Err(error) => self.install = Install::Failed(error),
             },
             Message::Downloaded(Ok(())) => {
-                if let Install::Downloading { done, total, .. } = &mut self.install {
+                if let Install::Downloading {
+                    done,
+                    total,
+                    launch,
+                    ..
+                } = &mut self.install
+                {
                     *done += 1;
                     if done == total {
-                        self.install = Install::Finished(format!("下載完成，共 {total} 個檔案"));
+                        let launch = launch.clone();
+                        return self.start_game(&launch);
                     }
                 }
             }
@@ -247,6 +283,25 @@ impl App {
             Message::Planned(Err(error)) | Message::Downloaded(Err(error)) => {
                 self.install = Install::Failed(error);
             }
+            Message::MemoryPicked(memory) => self.memory = memory,
+            Message::Game(GameEvent::Line(line)) => {
+                self.log.push(line);
+                // 只保留最後幾百行，避免記憶體一直增加
+                if self.log.len() > LOG_LINES {
+                    self.log.remove(0);
+                }
+            }
+            Message::Game(GameEvent::Exited(result)) => {
+                self.install = match result {
+                    Ok(Some(0)) => Install::Finished("遊戲已關閉".to_owned()),
+                    Ok(code) => Install::Failed(match code {
+                        Some(code) => format!("遊戲異常結束，結束代碼 {code}"),
+                        None => "遊戲被系統中止".to_owned(),
+                    }),
+                    Err(error) => Install::Failed(error),
+                };
+            }
+            Message::CloseLog => self.log.clear(),
             Message::CancelInstall => self.install = Install::Idle,
         }
         Task::none()
@@ -270,22 +325,46 @@ impl App {
             .cloned()
     }
 
+    fn start_game(&mut self, launch: &Launch) -> Task<Message> {
+        let Login::SignedIn(account) = &self.login else {
+            self.install = Install::Failed("下載完成，請登入後再啟動".to_owned());
+            return Task::none();
+        };
+        match launch::spawn(launch, account, self.memory.0) {
+            Ok(child) => {
+                self.install = Install::Running;
+                self.log.clear();
+                Task::run(launch::events(child, account), Message::Game)
+            }
+            Err(error) => {
+                self.install = Install::Failed(error);
+                Task::none()
+            }
+        }
+    }
+
     fn install_view(&self) -> Element<'_, Message> {
         let button_row = |status: String| {
+            let signed_in = matches!(self.login, Login::SignedIn(_));
             let label = match &self.selected {
-                Some(id) => format!("下載 {id}"),
+                _ if !signed_in => "請先登入".to_owned(),
+                Some(id) => format!("啟動 {id}"),
                 None => "先選一個版本".to_owned(),
             };
-            let download = button(text(label))
-                .on_press_maybe(self.selected.as_ref().map(|_| Message::Install));
-            row![text(status).width(Length::Fill), download]
-                .spacing(12)
-                .align_y(Center)
+            let ready = signed_in && self.selected.is_some();
+            row![
+                text(status).width(Length::Fill),
+                pick_list(Memory::ALL, Some(self.memory), Message::MemoryPicked),
+                button(text(label)).on_press_maybe(ready.then_some(Message::Play)),
+            ]
+            .spacing(12)
+            .align_y(Center)
         };
         let cancel = || button("取消").on_press(Message::CancelInstall);
 
         match &self.install {
             Install::Idle => button_row(String::new()).into(),
+            Install::Running => text("遊戲執行中").into(),
             Install::Finished(message) | Install::Failed(message) => {
                 button_row(message.clone()).into()
             }
@@ -320,6 +399,21 @@ impl App {
         }
     }
 
+    fn log_view(&self) -> Element<'_, Message> {
+        let lines = column(self.log.iter().map(|line| text(line).size(12).into()));
+        let mut content = column![
+            scrollable(lines)
+                .anchor_bottom()
+                .width(Length::Fill)
+                .height(Length::Fill)
+        ]
+        .spacing(12);
+        if !matches!(self.install, Install::Running) {
+            content = content.push(button("返回版本清單").on_press(Message::CloseLog));
+        }
+        content.into()
+    }
+
     fn view(&self) -> Element<'_, Message> {
         if let Login::Adding(adding) = &self.login {
             return add_account_view(adding);
@@ -332,7 +426,9 @@ impl App {
         ]
         .spacing(12);
 
+        let show_log = !self.log.is_empty() || matches!(self.install, Install::Running);
         let body: Element<_> = match &self.versions {
+            _ if show_log => self.log_view(),
             Versions::Loading => text("正在取得版本清單").into(),
             Versions::Failed(error) => column![
                 text(format!("無法取得版本清單：{error}")),
