@@ -289,7 +289,10 @@ mod tests {
         let client = install::client().unwrap();
         let manifest = crate::versions::fetch_manifest().await.unwrap();
         let version = manifest.versions.into_iter().find(|v| v.id == id).unwrap();
-        let plan = install::plan(client.clone(), version, dir).await.unwrap();
+        let game_dir = dir.join("instances").join(&id);
+        let plan = install::plan(client.clone(), version, dir, game_dir)
+            .await
+            .unwrap();
         let mut results = install::download_all(client, plan.files).boxed();
         while let Some(result) = results.next().await {
             result.unwrap();

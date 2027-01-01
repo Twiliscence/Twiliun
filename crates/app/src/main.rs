@@ -5,11 +5,12 @@ use std::fmt;
 
 use iced::widget::{
     button, checkbox, column, container, pick_list, progress_bar, qr_code, row, rule, scrollable,
-    space, text,
+    space, text, text_input,
 };
 use iced::{Center, Color, Element, Font, Length, Task, Theme, clipboard, task};
 use twiliun_core::auth::{self, Account, DeviceCode};
 use twiliun_core::install::{self, Plan};
+use twiliun_core::instances::{self, Instance};
 use twiliun_core::launch::{self, GameEvent, Launch};
 use twiliun_core::versions::{self, Version};
 
@@ -82,7 +83,14 @@ enum Install {
 
 struct App {
     install: Install,
-    memory: Memory,
+    instances: Vec<Instance>,
+    instance: Option<String>,
+    /// 按下啟動當時的實例，下載期間改選別的不受影響
+    playing: Option<Instance>,
+    /// Some 代表正在新增實例，內容是名稱
+    new_name: Option<String>,
+    confirm_delete: bool,
+    notice: Option<String>,
     log: Vec<String>,
     login: Login,
     theme: ThemeChoice,
@@ -110,6 +118,15 @@ enum Message {
     Logout,
     Play,
     MemoryPicked(Memory),
+    InstancePicked(String),
+    NewInstance,
+    NameChanged(String),
+    CreateInstance,
+    CancelCreate,
+    OpenFolder,
+    AskDelete,
+    CancelDelete,
+    Delete,
     Game(GameEvent),
     CloseLog,
     Planned(Result<Box<Plan>, String>),
@@ -132,8 +149,10 @@ impl fmt::Display for Memory {
     }
 }
 
-fn prepare(version: Version) -> Result<Task<Message>, String> {
-    let plan = install::plan(install::client()?, version, install::data_dir()?);
+fn prepare(version: Version, id: &str) -> Result<Task<Message>, String> {
+    let dir = install::data_dir()?;
+    let game_dir = instances::game_dir(&dir, id)?;
+    let plan = install::plan(install::client()?, version, dir, game_dir);
     let plan = async move { plan.await.map(Box::new) };
     Ok(Task::perform(plan, Message::Planned))
 }
@@ -148,7 +167,12 @@ impl App {
     fn new() -> (Self, Task<Message>) {
         let app = Self {
             install: Install::Idle,
-            memory: Memory(4),
+            instances: Vec::new(),
+            instance: None,
+            playing: None,
+            new_name: None,
+            confirm_delete: false,
+            notice: None,
             log: Vec::new(),
             login: Login::SignedOut(None),
             theme: ThemeChoice::System,
@@ -157,6 +181,8 @@ impl App {
             selected: None,
         };
         let mut app = app;
+        app.reload();
+        app.instance = app.instances.first().map(|i| i.id.clone());
         let (restore, handle) = Task::perform(auth::restore_login(), Message::Restored).abortable();
         app.login = Login::Restoring {
             _task: handle.abort_on_drop(),
@@ -257,13 +283,19 @@ impl App {
                 }
             }
             Message::Play => {
-                if let Some(version) = self.selected_version() {
-                    match prepare(version) {
+                if let Some(instance) = self.selected_instance().cloned() {
+                    let Some(version) = self.find_version(&instance.version) else {
+                        self.install =
+                            Install::Failed(format!("版本清單裡沒有 {}", instance.version));
+                        return Task::none();
+                    };
+                    match prepare(version, &instance.id) {
                         Ok(task) => {
                             let (task, handle) = task.abortable();
                             self.install = Install::Preparing {
                                 _task: handle.abort_on_drop(),
                             };
+                            self.playing = Some(instance);
                             return task;
                         }
                         Err(error) => self.install = Install::Failed(error),
@@ -307,7 +339,59 @@ impl App {
             Message::Planned(Err(error)) | Message::Downloaded(Err(error)) => {
                 self.install = Install::Failed(error);
             }
-            Message::MemoryPicked(memory) => self.memory = memory,
+            Message::MemoryPicked(memory) => {
+                if let Some(id) = &self.instance
+                    && let Some(instance) = self.instances.iter_mut().find(|i| &i.id == id)
+                {
+                    instance.memory_gb = memory.0;
+                    let saved = install::data_dir().and_then(|dir| instances::save(&dir, instance));
+                    self.notice = saved.err();
+                }
+            }
+            Message::InstancePicked(id) => {
+                self.instance = Some(id);
+                self.confirm_delete = false;
+            }
+            Message::NewInstance => {
+                self.new_name = Some(String::new());
+                self.selected = None;
+                self.confirm_delete = false;
+            }
+            Message::NameChanged(name) => self.new_name = Some(name),
+            Message::CancelCreate => self.new_name = None,
+            Message::CreateInstance => {
+                if let (Some(name), Some(version)) = (&self.new_name, &self.selected) {
+                    match install::data_dir().and_then(|dir| instances::create(&dir, name, version))
+                    {
+                        Ok(instance) => {
+                            self.instance = Some(instance.id);
+                            self.new_name = None;
+                            self.reload();
+                        }
+                        Err(error) => self.notice = Some(error),
+                    }
+                }
+            }
+            Message::OpenFolder => {
+                if let Some(id) = &self.instance {
+                    let opened = install::data_dir()
+                        .and_then(|dir| instances::game_dir(&dir, id))
+                        .and_then(|dir| open::that_detached(dir).map_err(|e| e.to_string()));
+                    self.notice = opened.err();
+                }
+            }
+            Message::AskDelete => self.confirm_delete = true,
+            Message::CancelDelete => self.confirm_delete = false,
+            Message::Delete => {
+                self.confirm_delete = false;
+                if !self.busy()
+                    && let Some(id) = &self.instance
+                {
+                    let deleted = install::data_dir().and_then(|dir| instances::delete(&dir, id));
+                    self.notice = deleted.err();
+                    self.reload();
+                }
+            }
             Message::Game(GameEvent::Line(line)) => {
                 self.log.push(line);
                 // 只保留最後幾百行，避免記憶體一直增加
@@ -340,13 +424,34 @@ impl App {
         }
     }
 
-    fn selected_version(&self) -> Option<Version> {
+    fn find_version(&self, id: &str) -> Option<Version> {
         let Versions::Loaded(list) = &self.versions else {
             return None;
         };
-        list.iter()
-            .find(|v| Some(&v.id) == self.selected.as_ref())
-            .cloned()
+        list.iter().find(|v| v.id == id).cloned()
+    }
+
+    fn selected_instance(&self) -> Option<&Instance> {
+        self.instances
+            .iter()
+            .find(|i| Some(&i.id) == self.instance.as_ref())
+    }
+
+    fn busy(&self) -> bool {
+        matches!(
+            self.install,
+            Install::Preparing { .. } | Install::Downloading { .. } | Install::Running
+        )
+    }
+
+    fn reload(&mut self) {
+        match install::data_dir().and_then(|dir| instances::list(&dir)) {
+            Ok(list) => self.instances = list,
+            Err(error) => self.notice = Some(error),
+        }
+        if self.selected_instance().is_none() {
+            self.instance = self.instances.first().map(|i| i.id.clone());
+        }
     }
 
     fn start_game(&mut self, launch: &Launch) -> Task<Message> {
@@ -354,7 +459,11 @@ impl App {
             self.install = Install::Failed("下載完成，請登入後再啟動".to_owned());
             return Task::none();
         };
-        match launch::spawn(launch, account, self.memory.0) {
+        let memory = self
+            .playing
+            .as_ref()
+            .map_or(instances::DEFAULT_MEMORY_GB, |i| i.memory_gb);
+        match launch::spawn(launch, account, memory) {
             Ok(child) => {
                 self.install = Install::Running;
                 self.log.clear();
@@ -370,19 +479,19 @@ impl App {
     fn install_view(&self) -> Element<'_, Message> {
         let button_row = |status: String| {
             let signed_in = matches!(self.login, Login::SignedIn(_));
-            let label = match &self.selected {
+            let instance = self.selected_instance();
+            let label = match instance {
                 _ if !signed_in => "請先登入".to_owned(),
-                Some(id) => format!("啟動 {id}"),
-                None => "先選一個版本".to_owned(),
+                Some(instance) => format!("啟動 {}", instance.name),
+                None => "先新增實例".to_owned(),
             };
-            let ready = signed_in && self.selected.is_some();
-            row![
-                text(status).width(Length::Fill),
-                pick_list(Memory::ALL, Some(self.memory), Message::MemoryPicked),
-                button(text(label)).on_press_maybe(ready.then_some(Message::Play)),
-            ]
-            .spacing(12)
-            .align_y(Center)
+            let ready = signed_in && instance.is_some();
+            let memory = instance.map(|i| Memory(i.memory_gb));
+            row![text(status).width(Length::Fill)]
+                .push(memory.map(|m| pick_list(Memory::ALL, Some(m), Message::MemoryPicked)))
+                .push(button(text(label)).on_press_maybe(ready.then_some(Message::Play)))
+                .spacing(12)
+                .align_y(Center)
         };
         let cancel = || button("取消").on_press(Message::CancelInstall);
 
@@ -443,7 +552,7 @@ impl App {
         ]
         .spacing(12);
         if !matches!(self.install, Install::Running) {
-            content = content.push(button("返回版本清單").on_press(Message::CloseLog));
+            content = content.push(button("返回實例清單").on_press(Message::CloseLog));
         }
         content.into()
     }
@@ -461,14 +570,93 @@ impl App {
         .spacing(12);
 
         let show_log = !self.log.is_empty() || matches!(self.install, Install::Running);
-        let body: Element<_> = match &self.versions {
-            _ if show_log => self.log_view(),
-            Versions::Loading => text("正在取得版本清單").into(),
+        let body = if show_log {
+            self.log_view()
+        } else if let Some(name) = &self.new_name {
+            self.new_instance_view(name)
+        } else {
+            self.instances_view()
+        };
+
+        let mut content = column![header, self.account_view(), body].spacing(16);
+        if let Some(notice) = &self.notice {
+            content = content.push(text(notice).style(text::danger));
+        }
+        if self.new_name.is_none() {
+            content = content.push(self.install_view());
+        }
+
+        container(content).padding(20).into()
+    }
+
+    fn instances_view(&self) -> Element<'_, Message> {
+        let items = self.instances.iter().map(|instance| {
+            let style = if self.instance.as_ref() == Some(&instance.id) {
+                button::primary
+            } else {
+                button::text
+            };
+            button(row![
+                text(&instance.name).width(Length::Fill),
+                text(&instance.version),
+            ])
+            .width(Length::Fill)
+            .style(style)
+            .on_press(Message::InstancePicked(instance.id.clone()))
+            .into()
+        });
+
+        let selected = self.selected_instance();
+        let mut actions = row![
+            button("新增實例").on_press(Message::NewInstance),
+            space().width(Length::Fill),
+        ]
+        .spacing(12)
+        .align_y(Center);
+        match selected {
+            Some(instance) if self.confirm_delete => {
+                actions = actions
+                    .push(text(format!(
+                        "把 {} 和裡面的世界移到資源回收筒？",
+                        instance.name
+                    )))
+                    .push(
+                        button("刪除")
+                            .style(button::danger)
+                            .on_press(Message::Delete),
+                    )
+                    .push(button("保留").on_press(Message::CancelDelete));
+            }
+            Some(_) => {
+                actions = actions
+                    .push(
+                        button("開啟資料夾")
+                            .style(button::secondary)
+                            .on_press(Message::OpenFolder),
+                    )
+                    .push(
+                        button("刪除")
+                            .style(button::secondary)
+                            .on_press_maybe((!self.busy()).then_some(Message::AskDelete)),
+                    );
+            }
+            None => {}
+        }
+
+        column![actions, scrollable(column(items)).height(Length::Fill)]
+            .spacing(12)
+            .into()
+    }
+
+    fn new_instance_view<'a>(&'a self, name: &'a str) -> Element<'a, Message> {
+        let versions: Element<_> = match &self.versions {
+            Versions::Loading => text("正在取得版本清單").height(Length::Fill).into(),
             Versions::Failed(error) => column![
                 text(format!("無法取得版本清單：{error}")),
                 button("重試").on_press(Message::Retry),
             ]
             .spacing(12)
+            .height(Length::Fill)
             .into(),
             Versions::Loaded(list) => {
                 let items = list
@@ -497,9 +685,21 @@ impl App {
             }
         };
 
-        container(column![header, self.account_view(), body, self.install_view()].spacing(16))
-            .padding(20)
-            .into()
+        column![
+            text_input("實例名稱，留空就用版本號", name).on_input(Message::NameChanged),
+            versions,
+            row![
+                space().width(Length::Fill),
+                button("取消")
+                    .style(button::secondary)
+                    .on_press(Message::CancelCreate),
+                button("建立")
+                    .on_press_maybe(self.selected.is_some().then_some(Message::CreateInstance)),
+            ]
+            .spacing(12),
+        ]
+        .spacing(12)
+        .into()
     }
 }
 

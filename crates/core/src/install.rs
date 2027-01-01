@@ -222,7 +222,12 @@ fn library_files(libraries: Vec<Library>, root: &Path) -> Result<Libraries, Stri
 }
 
 /// 下載版本檔、資源索引和 Java 清單，回傳需要的檔案和啟動方式。
-pub async fn plan(client: Client, version: Version, dir: PathBuf) -> Result<Plan, String> {
+pub async fn plan(
+    client: Client,
+    version: Version,
+    dir: PathBuf,
+    game_dir: PathBuf,
+) -> Result<Plan, String> {
     let version_dir = safe_join(&dir.join("versions"), &version.id)?;
     let json = Download {
         url: version.url,
@@ -297,7 +302,6 @@ pub async fn plan(client: Client, version: Version, dir: PathBuf) -> Result<Plan
     files.sort_by(|a, b| a.path.cmp(&b.path));
     files.dedup_by(|a, b| a.path == b.path);
 
-    let game_dir = safe_join(&dir.join("instances"), &version.id)?;
     let legacy_assets = keep_names.then(|| LegacyAssets {
         target: if index.map_to_resources {
             game_dir.join("resources")
@@ -493,7 +497,11 @@ mod tests {
         let client = client().unwrap();
         let manifest = crate::versions::fetch_manifest().await.unwrap();
         let version = manifest.versions.into_iter().find(|v| v.id == id).unwrap();
-        let files = plan(client.clone(), version, dir).await.unwrap().files;
+        let game_dir = dir.join("instances").join(&id);
+        let files = plan(client.clone(), version, dir, game_dir)
+            .await
+            .unwrap()
+            .files;
         println!("{} 個檔案", files.len());
         let mut results = download_all(client, files.clone()).boxed();
         while let Some(result) = results.next().await {

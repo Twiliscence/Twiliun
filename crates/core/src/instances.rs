@@ -1,0 +1,157 @@
+//! 每個實例是 `instances/<id>` 一個資料夾，同時是遊戲資料夾。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::install::safe_join;
+
+const CONFIG: &str = "instance.json";
+pub const DEFAULT_MEMORY_GB: u32 = 4;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Instance {
+    /// 資料夾名稱
+    #[serde(skip)]
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub memory_gb: u32,
+}
+
+pub fn game_dir(data_dir: &Path, id: &str) -> Result<PathBuf, String> {
+    safe_join(&data_dir.join("instances"), id)
+}
+
+/// 沒有設定檔的資料夾是舊版啟動器建立的，資料夾名稱就是版本。
+pub fn list(data_dir: &Path) -> Result<Vec<Instance>, String> {
+    let root = data_dir.join("instances");
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("無法讀取實例資料夾：{error}")),
+    };
+
+    let mut instances = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().into_owned();
+        let instance = match fs::read(entry.path().join(CONFIG)) {
+            // 設定檔壞掉時一樣列出來，資料夾名稱當版本
+            Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+            Err(_) => None,
+        }
+        .unwrap_or_else(|| Instance {
+            id: String::new(),
+            name: id.clone(),
+            version: id.clone(),
+            memory_gb: DEFAULT_MEMORY_GB,
+        });
+        instances.push(Instance { id, ..instance });
+    }
+    instances.sort_by_key(|i| i.name.to_lowercase());
+    Ok(instances)
+}
+
+/// 名稱轉成三個系統都能用的資料夾名稱
+fn folder_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || "\\/:*?\"<>|".contains(c) {
+                '-'
+            } else {
+                c
+            }
+        })
+        .take(60)
+        .collect();
+    let cleaned = cleaned.trim_matches([' ', '.']);
+    // Windows 保留的裝置名稱
+    let stem = cleaned.split('.').next().unwrap_or_default().to_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.ends_with(|c: char| c.is_ascii_digit()));
+    if cleaned.is_empty() || reserved {
+        "instance".to_owned()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+pub fn create(data_dir: &Path, name: &str, version: &str) -> Result<Instance, String> {
+    let name = match name.trim() {
+        "" => version,
+        name => name,
+    };
+    let root = data_dir.join("instances");
+    fs::create_dir_all(&root).map_err(|e| format!("無法建立實例資料夾：{e}"))?;
+
+    let base = folder_name(name);
+    let mut id = base.clone();
+    let mut number = 1;
+    // create_dir 在資料夾已存在時失敗，不會覆蓋別的實例
+    loop {
+        match fs::create_dir(game_dir(data_dir, &id)?) {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                number += 1;
+                id = format!("{base} ({number})");
+            }
+            Err(error) => return Err(format!("無法建立實例：{error}")),
+        }
+    }
+
+    let instance = Instance {
+        id,
+        name: name.to_owned(),
+        version: version.to_owned(),
+        memory_gb: DEFAULT_MEMORY_GB,
+    };
+    save(data_dir, &instance)?;
+    Ok(instance)
+}
+
+pub fn save(data_dir: &Path, instance: &Instance) -> Result<(), String> {
+    let path = game_dir(data_dir, &instance.id)?.join(CONFIG);
+    let json = serde_json::to_vec_pretty(instance).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| format!("無法儲存實例設定：{e}"))
+}
+
+/// 移到資源回收筒，裡面的世界還救得回來。
+pub fn delete(data_dir: &Path, id: &str) -> Result<(), String> {
+    trash::delete(game_dir(data_dir, id)?).map_err(|e| format!("無法刪除實例：{e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_names_are_safe() {
+        assert_eq!(folder_name("生存 1.21"), "生存 1.21");
+        assert_eq!(folder_name("../../x"), "-..-x");
+        assert_eq!(folder_name(" .. "), "instance");
+        assert_eq!(folder_name("con.txt"), "instance");
+        assert_eq!(folder_name("COM1"), "instance");
+    }
+
+    #[test]
+    fn create_list_and_adopt() {
+        let dir = std::env::temp_dir().join(format!("twiliun-test-{}", std::process::id()));
+        let first = create(&dir, "a", "1.0").unwrap();
+        let second = create(&dir, "a", "2.0").unwrap();
+        assert_eq!((first.id.as_str(), second.id.as_str()), ("a", "a (2)"));
+        fs::create_dir_all(dir.join("instances").join("1.12.2")).unwrap();
+
+        let all = list(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].version, "1.12.2");
+        assert_eq!(all[1], first);
+    }
+}
