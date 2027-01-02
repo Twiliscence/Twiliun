@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::content::replace_file;
 use crate::install::safe_join;
+use crate::limits::Limits;
 use crate::loader::Loader;
 
 const CONFIG: &str = "instance.json";
@@ -27,9 +29,25 @@ pub struct Instance {
     /// 啟動後直接連線的伺服器
     #[serde(default)]
     pub server: Option<String>,
+    /// 記憶體硬上限和 CPU 上限，預設不限制
+    #[serde(default)]
+    pub limits: Limits,
+    /// 遊戲資料夾超過這個大小時提醒
+    #[serde(default)]
+    pub disk_warning_mb: Option<u64>,
     /// 前一版設定檔的欄位，讀取後轉成 loader
     #[serde(default, skip_serializing)]
     fabric: Option<String>,
+}
+
+/// 這個遊戲資料夾的 Minecraft 版本。沒有設定檔時資料夾名稱就是版本
+pub(crate) fn version(game_dir: &Path) -> String {
+    fs::read(game_dir.join(CONFIG))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Instance>(&bytes).ok())
+        .map(|instance| instance.version)
+        .or_else(|| Some(game_dir.file_name()?.to_str()?.to_owned()))
+        .unwrap_or_default()
 }
 
 pub fn game_dir(data_dir: &Path, id: &str) -> Result<PathBuf, String> {
@@ -64,6 +82,8 @@ pub fn list(data_dir: &Path) -> Result<Vec<Instance>, String> {
             loader: None,
             twiliscence: false,
             server: None,
+            limits: Limits::default(),
+            disk_warning_mb: None,
             fabric: None,
         });
         let loader = instance.loader.or(instance.fabric.map(Loader::Fabric));
@@ -76,6 +96,26 @@ pub fn list(data_dir: &Path) -> Result<Vec<Instance>, String> {
     }
     instances.sort_by_key(|i| i.name.to_lowercase());
     Ok(instances)
+}
+
+/// 伺服器主頁使用的唯一實例。沒有時建立，其他實例不受影響。
+pub fn twiliscence(data_dir: &Path) -> Result<Instance, String> {
+    let mut found: Vec<Instance> = list(data_dir)?
+        .into_iter()
+        .filter(|i| i.twiliscence)
+        .collect();
+    if !found.is_empty() {
+        let index = found
+            .iter()
+            .position(|i| i.id == "Twiliscence")
+            .unwrap_or(0);
+        return Ok(found.swap_remove(index));
+    }
+    // 版本在第一次啟動時由設定檔決定
+    let mut instance = create(data_dir, "Twiliscence", "1.21.4", None)?;
+    instance.twiliscence = true;
+    save(data_dir, &instance)?;
+    Ok(instance)
 }
 
 /// 名稱轉成三個系統都能用的資料夾名稱
@@ -141,6 +181,8 @@ pub fn create(
         loader,
         twiliscence: false,
         server: None,
+        limits: Limits::default(),
+        disk_warning_mb: None,
         fabric: None,
     };
     if instance.loader.is_some() {
@@ -154,7 +196,7 @@ pub fn create(
 pub fn save(data_dir: &Path, instance: &Instance) -> Result<(), String> {
     let path = game_dir(data_dir, &instance.id)?.join(CONFIG);
     let json = serde_json::to_vec_pretty(instance).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| format!("無法儲存實例設定：{e}"))
+    replace_file(&path, &json).map_err(|e| format!("無法儲存實例設定：{e}"))
 }
 
 /// 移到資源回收筒，裡面的世界還救得回來。
@@ -173,6 +215,18 @@ mod tests {
         assert_eq!(folder_name(" .. "), "instance");
         assert_eq!(folder_name("con.txt"), "instance");
         assert_eq!(folder_name("COM1"), "instance");
+    }
+
+    #[test]
+    fn single_twiliscence_instance() {
+        let dir = std::env::temp_dir().join(format!("twiliun-single-{}", std::process::id()));
+        create(&dir, "Twiliscence", "1.0", None).unwrap();
+        let first = twiliscence(&dir).unwrap();
+        let again = twiliscence(&dir).unwrap();
+        let count = list(&dir).unwrap().len();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(first.id, "Twiliscence (2)");
+        assert_eq!((again, count), (first, 2));
     }
 
     #[test]
