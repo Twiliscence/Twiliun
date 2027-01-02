@@ -6,6 +6,7 @@ use twiliun_core::instances::{self, Instance};
 use twiliun_core::limits;
 
 use crate::browse::Choice;
+use crate::motion::Motion;
 use crate::view;
 use crate::{App, Message as Root, Place, blocking, theme};
 
@@ -84,7 +85,7 @@ fn picker<'a, T: Copy + PartialEq + 'static>(
     .width(300)
     .style(theme::dropdown)
     .menu_style(theme::dropdown_menu)
-    .into()
+    .block()
 }
 
 impl App {

@@ -10,6 +10,7 @@ pub mod launch;
 pub mod limits;
 pub mod loader;
 pub mod modrinth;
+pub mod modules;
 pub mod pack;
 pub mod settings;
 pub mod versions;

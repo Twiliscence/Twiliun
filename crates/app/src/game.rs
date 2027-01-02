@@ -69,6 +69,8 @@ pub struct State {
     /// 這次遊戲有設資源上限
     limited: bool,
     pub lines: Vec<String>,
+    /// 紀錄畫面的搜尋字串
+    pub search: String,
     /// 紀錄畫面選的那次遊戲和內容
     pub viewing: Option<(u64, Vec<String>)>,
     /// 有紀錄的各次遊戲，新的在前
@@ -123,6 +125,7 @@ pub enum Message {
     CloseFailed(Result<(), String>),
     CloseTimeout(u32),
     ViewLog(u64),
+    SearchLog(String),
     /// 清單和選到那一次的內容
     LogsLoaded(Vec<u64>, Option<(u64, Result<Vec<String>, String>)>),
 }
@@ -175,7 +178,12 @@ impl App {
         let missing = self.t().version_missing;
         let prepare = async move {
             let client = install::client()?;
-            let instance = pack::sync(client.clone(), data_dir.clone(), instance).await?;
+            // 玩家選的其他版本不套伺服器設定
+            let instance = if instance.twiliscence {
+                pack::sync(client.clone(), data_dir.clone(), instance).await?
+            } else {
+                instance
+            };
             let manifest = versions::fetch_manifest()
                 .await
                 .map_err(|e| e.to_string())?;
@@ -253,6 +261,7 @@ impl App {
                     Err(error) => return self.fail(error),
                 }
             }
+            Message::SearchLog(search) => self.game.search = search,
             Message::Cancel => {
                 if self.game.preparing() {
                     self.game.stage = Stage::Idle;

@@ -35,15 +35,14 @@ struct Colors {
     /// 輸入框這類要看得出範圍的邊框
     edge: Color,
     button: Color,
+    /// 方塊按鈕的石頭灰
+    stone: Color,
     button_hover: Color,
     selected: Color,
     muted: Color,
     accent: Color,
-    accent_hover: Color,
     go: Color,
-    go_hover: Color,
     danger: Color,
-    danger_hover: Color,
     /// accent、go、danger 底色上的文字
     on_fill: Color,
     disabled: Color,
@@ -58,15 +57,13 @@ const LIGHT_COLORS: Colors = Colors {
     frame: color!(0x7d899a),
     edge: color!(0x6b7a90),
     button: color!(0xe9eef7),
+    stone: color!(0xc6c6c6),
     button_hover: color!(0xdbe4f3),
     selected: color!(0xd8e5fb),
     muted: color!(0x526178),
     accent: color!(0x245bc6),
-    accent_hover: color!(0x1e4da8),
     go: color!(0xa84a12),
-    go_hover: color!(0x8c3c0d),
     danger: color!(0xb71727),
-    danger_hover: color!(0x99101f),
     on_fill: color!(0xffffff),
     disabled: color!(0xe2e6ed),
     disabled_text: color!(0x556072),
@@ -80,15 +77,13 @@ const DARK_COLORS: Colors = Colors {
     frame: color!(0x09080a),
     edge: color!(0x6e7681),
     button: color!(0x3a373e),
+    stone: color!(0x3b383f),
     button_hover: color!(0x4a4650),
     selected: color!(0x26344d),
     muted: color!(0x9aa3ad),
     accent: color!(0x6c9cf5),
-    accent_hover: color!(0x86adf8),
     go: color!(0xf2904e),
-    go_hover: color!(0xffa768),
     danger: color!(0xff5b5b),
-    danger_hover: color!(0xff7b72),
     on_fill: color!(0x07111f),
     disabled: color!(0x2a282d),
     disabled_text: color!(0x949ca6),
@@ -165,7 +160,7 @@ fn border(color: Color) -> Border {
     Border {
         color,
         width: 2.0,
-        radius: 2.0.into(),
+        radius: 0.0.into(),
     }
 }
 
@@ -215,7 +210,7 @@ fn flat(background: Color) -> container::Style {
     container::Style {
         background: Some(background.into()),
         border: Border {
-            radius: 4.0.into(),
+            radius: 0.0.into(),
             ..Border::default()
         },
         ..container::Style::default()
@@ -246,25 +241,17 @@ pub fn warning_box(theme: &Theme) -> container::Style {
     boxed(colors(theme).well, theme.palette().warning)
 }
 
-fn block_button(
-    theme: &Theme,
-    status: button::Status,
-    base: Color,
-    hover: Color,
-    label: Color,
-) -> button::Style {
+/// 只給底色和外框，斜角、厚度和動畫由 `motion` 畫
+fn block_button(theme: &Theme, status: button::Status, base: Color, label: Color) -> button::Style {
     let c = colors(theme);
-    let (background, text_color, depth) = match status {
-        button::Status::Active => (bevel(base, false), label, 2.0),
-        button::Status::Hovered => (bevel(hover, false), label, 2.0),
-        button::Status::Pressed => (bevel(hover, true), label, 0.0),
-        button::Status::Disabled => (c.disabled.into(), c.disabled_text, 0.0),
+    let (background, text_color) = match status {
+        button::Status::Disabled => (c.disabled, c.disabled_text),
+        _ => (base, label),
     };
     button::Style {
-        background: Some(background),
+        background: Some(background.into()),
         text_color,
         border: border(c.frame),
-        shadow: drop_shadow(depth),
         ..button::Style::default()
     }
 }
@@ -272,46 +259,18 @@ fn block_button(
 /// 建立、登入這類每個畫面的主要動作
 pub fn primary_button(theme: &Theme, status: button::Status) -> button::Style {
     let c = colors(theme);
-    block_button(theme, status, c.accent, c.accent_hover, c.on_fill)
+    block_button(theme, status, c.accent, c.on_fill)
 }
 
 /// 只給啟動按鈕用
 pub fn launch_button(theme: &Theme, status: button::Status) -> button::Style {
     let c = colors(theme);
-    block_button(theme, status, c.go, c.go_hover, c.on_fill)
+    block_button(theme, status, c.go, c.on_fill)
 }
 
-/// 次要動作不做斜角和陰影，像素立體只留給主要按鈕
 pub fn secondary_button(theme: &Theme, status: button::Status) -> button::Style {
     let c = colors(theme);
-    let (background, text_color) = match status {
-        button::Status::Active => (c.button, theme.palette().text),
-        button::Status::Hovered | button::Status::Pressed => (c.button_hover, theme.palette().text),
-        button::Status::Disabled => (c.disabled, c.disabled_text),
-    };
-    button::Style {
-        background: Some(background.into()),
-        text_color,
-        border: Border {
-            radius: 4.0.into(),
-            ..Border::default()
-        },
-        ..button::Style::default()
-    }
-}
-
-/// 疊在主視覺上的低調按鈕，游標移上去才有底色
-pub fn ghost_button(theme: &Theme, status: button::Status) -> button::Style {
-    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-    button::Style {
-        background: hovered.then(|| Color::from_rgba(1.0, 1.0, 1.0, 0.14).into()),
-        text_color: theme.palette().text,
-        border: Border {
-            radius: 4.0.into(),
-            ..Border::default()
-        },
-        ..button::Style::default()
-    }
+    block_button(theme, status, c.stone, theme.palette().text)
 }
 
 /// 主視覺上下壓暗，讓標題列和操作列的字看得清楚
@@ -334,7 +293,7 @@ pub fn bar(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(colors(theme).page_bottom.scale_alpha(0.7).into()),
         border: Border {
-            radius: 6.0.into(),
+            radius: 0.0.into(),
             ..Border::default()
         },
         ..container::Style::default()
@@ -343,7 +302,7 @@ pub fn bar(theme: &Theme) -> container::Style {
 
 pub fn danger_button(theme: &Theme, status: button::Status) -> button::Style {
     let c = colors(theme);
-    block_button(theme, status, c.danger, c.danger_hover, c.on_fill)
+    block_button(theme, status, c.danger, c.on_fill)
 }
 
 /// 網址這類看起來是連結的按鈕
@@ -472,7 +431,7 @@ pub fn phone(theme: &Theme) -> container::Style {
     container::Style {
         border: Border {
             width: 6.0,
-            radius: 12.0.into(),
+            radius: 0.0.into(),
             ..border(c.edge)
         },
         shadow: drop_shadow(6.0),
@@ -525,6 +484,17 @@ pub fn part_card(state: PartState) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// 配置頁的一格。外框由 `motion` 畫，這裡只管底色
+pub fn item_slot(lit: bool) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let c = colors(theme);
+        container::Style {
+            background: lit.then(|| c.selected.into()),
+            ..container::Style::default()
+        }
+    }
+}
+
 /// 圖示顏色。文字色、填色按鈕上的顏色、強調色、危險色。
 pub fn ink(theme: &Theme) -> Color {
     theme.palette().text
@@ -561,9 +531,6 @@ pub enum Icon {
     Phone,
     Search,
     Gear,
-    Fabric,
-    Forge,
-    NeoForge,
     Picture,
     Globe,
     Sun,
@@ -573,7 +540,7 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 17] = [
         Self::Block,
         Self::User,
         Self::Plus,
@@ -586,9 +553,6 @@ impl Icon {
         Self::Phone,
         Self::Search,
         Self::Gear,
-        Self::Fabric,
-        Self::Forge,
-        Self::NeoForge,
         Self::Picture,
         Self::Globe,
         Self::Sun,
@@ -647,18 +611,6 @@ impl Icon {
                 "...##...", ".#.##.#.", "..####..", "###..###", "###..###", "..####..", ".#.##.#.",
                 "...##...",
             ],
-            Self::Fabric => [
-                "##++##++", "##++##++", "++##++##", "++##++##", "##++##++", "##++##++", "++##++##",
-                "++##++##",
-            ],
-            Self::Forge => [
-                "........", "########", "########", "..####..", "...##...", "..####..", ".######.",
-                "........",
-            ],
-            Self::NeoForge => [
-                "#......#", "##....##", "########", "#+####+#", "########", ".##++##.", "..####..",
-                "...##...",
-            ],
             Self::Picture => [
                 "########", "#....++#", "#....++#", "#..#...#", "#.###..#", "#####.##", "########",
                 "########",
@@ -686,6 +638,8 @@ impl Icon {
 struct PixelIcon {
     icon: Icon,
     ink: fn(&Theme) -> Color,
+    /// 順時針轉幾個 90 度
+    turn: u8,
 }
 
 impl<M> canvas::Program<M> for PixelIcon {
@@ -709,6 +663,13 @@ impl<M> canvas::Program<M> for PixelIcon {
                     b'+' => solid.scale_alpha(0.55),
                     _ => continue,
                 };
+                // 只轉直角，像素仍然對齊格子
+                let (x, y) = match self.turn % 4 {
+                    1 => (7 - y, x),
+                    2 => (7 - x, 7 - y),
+                    3 => (y, 7 - x),
+                    _ => (x, y),
+                };
                 frame.fill_rectangle(
                     Point::new(x as f32 * cell, y as f32 * cell),
                     Size::new(cell, cell),
@@ -722,7 +683,16 @@ impl<M> canvas::Program<M> for PixelIcon {
 
 /// `size` 用 8 的倍數，像素邊緣才不會糊
 pub fn icon<'a, M: 'a>(icon: Icon, size: f32, ink: fn(&Theme) -> Color) -> Element<'a, M> {
-    Canvas::new(PixelIcon { icon, ink })
+    spinning(icon, size, ink, 0)
+}
+
+pub fn spinning<'a, M: 'a>(
+    icon: Icon,
+    size: f32,
+    ink: fn(&Theme) -> Color,
+    turn: u8,
+) -> Element<'a, M> {
+    Canvas::new(PixelIcon { icon, ink, turn })
         .width(size)
         .height(size)
         .into()
@@ -799,14 +769,7 @@ mod tests {
                 assert!(contrast(c.edge, bg) >= 3.0, "edge on {bg:?}");
             }
             assert!(contrast(palette.text, c.button_hover) >= 4.5);
-            for bg in [
-                c.accent,
-                c.accent_hover,
-                c.go,
-                c.go_hover,
-                c.danger,
-                c.danger_hover,
-            ] {
+            for bg in [c.accent, c.go, c.danger] {
                 assert!(contrast(c.on_fill, bg) >= 4.5, "on_fill on {bg:?}");
             }
             assert!(contrast(c.disabled_text, c.disabled) >= 4.5);

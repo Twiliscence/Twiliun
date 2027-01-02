@@ -1,11 +1,14 @@
 //! 可拆卸式手機：啟用中的零件插在機身上，停用的放在零件架。
 
-use iced::widget::{button, column, container, mouse_area, row, scrollable, space, text};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use iced::widget::{button, column, container, keyed, mouse_area, row, scrollable, space, text};
 use iced::{Center, Element, Length, Task, mouse};
 use twiliun_core::content::{ModSource, World};
 use twiliun_core::modrinth::ProjectKind;
 
 use crate::jobs::{self, ImportKind, Job};
+use crate::motion::Motion;
 use crate::theme::{self, Icon, PartState};
 use crate::{App, Screen, view};
 
@@ -23,8 +26,8 @@ pub enum Tab {
 /// 同名的項目可能同時在啟用和停用資料夾，要加上狀態才分得開
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Key {
-    name: String,
-    on: bool,
+    pub name: String,
+    pub on: bool,
 }
 
 #[derive(Default)]
@@ -64,16 +67,16 @@ fn wrap(message: Message) -> crate::Message {
     crate::Message::Phone(message)
 }
 
-struct Part {
-    key: Key,
-    title: String,
+pub struct Part {
+    pub key: Key,
+    pub title: String,
     detail: Option<String>,
-    locked: bool,
+    pub locked: bool,
     removable: bool,
     /// 重新啟動後才生效
     waiting: bool,
     /// 還沒匯入的檔案
-    importing: bool,
+    pub importing: bool,
 }
 
 impl Part {
@@ -95,12 +98,16 @@ impl Part {
 
 impl App {
     /// 目前分頁能不能改
-    fn phone_lock(&self) -> Option<&'static str> {
+    pub fn phone_lock(&self) -> Option<&'static str> {
+        self.lock_of(self.phone.tab)
+    }
+
+    pub fn lock_of(&self, tab: Tab) -> Option<&'static str> {
         let t = self.t();
         if self.game.preparing() {
             return Some(t.locked_while_preparing);
         }
-        match self.phone.tab {
+        match tab {
             // 遊戲結束時會覆寫 options.txt
             Tab::ResourcePacks if self.game.running() => Some(t.switch_in_game),
             Tab::Worlds if self.game.running() => Some(t.locked_while_running),
@@ -109,8 +116,12 @@ impl App {
     }
 
     fn parts(&self) -> Vec<Part> {
+        self.parts_of(self.phone.tab)
+    }
+
+    pub fn parts_of(&self, tab: Tab) -> Vec<Part> {
         let t = self.t();
-        match self.phone.tab {
+        match tab {
             Tab::Mods => {
                 let running = self.game.running();
                 let mut parts: Vec<Part> = self
@@ -178,7 +189,7 @@ impl App {
             .collect()
     }
 
-    fn toggle(&mut self, key: Key) -> Task<crate::Message> {
+    pub fn toggle(&mut self, key: Key) -> Task<crate::Message> {
         if self.phone_lock().is_some() || self.working {
             return Task::none();
         }
@@ -308,31 +319,42 @@ impl App {
         } else if part.importing {
             actions = actions.push(
                 view::secondary(t.cancel)
-                    .on_press(wrap(Message::CancelImport(part.key.name.clone()))),
+                    .on_press(wrap(Message::CancelImport(part.key.name.clone())))
+                    .block(),
             );
         } else if self.phone.confirm.as_ref() == Some(&part.key) {
             actions = actions
                 .push(
                     button(t.remove)
                         .style(theme::danger_button)
-                        .on_press(wrap(Message::Remove(part.key.clone()))),
+                        .on_press(wrap(Message::Remove(part.key.clone())))
+                        .block(),
                 )
-                .push(view::secondary(t.keep).on_press(wrap(Message::Keep)));
+                .push(
+                    view::secondary(t.keep)
+                        .on_press(wrap(Message::Keep))
+                        .block(),
+                );
         } else {
             if self.phone.tab == Tab::ResourcePacks && part.key.on && !first {
-                actions =
-                    actions.push(view::secondary(t.raise).on_press_maybe(
-                        movable.then(|| wrap(Message::Raise(part.key.name.clone()))),
-                    ));
+                actions = actions.push(
+                    view::secondary(t.raise)
+                        .on_press_maybe(
+                            movable.then(|| wrap(Message::Raise(part.key.name.clone()))),
+                        )
+                        .block(),
+                );
             }
             actions = actions.push(
                 view::secondary(if part.key.on { t.detach } else { t.attach })
-                    .on_press_maybe(movable.then(|| wrap(Message::Toggle(part.key.clone())))),
+                    .on_press_maybe(movable.then(|| wrap(Message::Toggle(part.key.clone()))))
+                    .block(),
             );
             if part.removable {
                 actions = actions.push(view::tip(
                     view::icon_button(Icon::Trash)
-                        .on_press(wrap(Message::AskRemove(part.key.clone()))),
+                        .on_press(wrap(Message::AskRemove(part.key.clone())))
+                        .block(),
                     t.remove,
                 ));
             }
@@ -356,7 +378,7 @@ impl App {
                 } else {
                     mouse::Interaction::Grab
                 })
-                .into()
+                .smooth()
         } else {
             card.into()
         }
@@ -366,13 +388,20 @@ impl App {
     fn side<'a>(&'a self, on: bool, parts: Vec<Part>, locked: bool) -> Element<'a, crate::Message> {
         let t = self.t();
         let count = parts.len();
-        let mut list = column![].spacing(8);
+        // 用名稱當鍵，只有剛移過來的零件會播放動畫
+        let mut list = keyed::Column::new().spacing(8);
         for (index, part) in parts.into_iter().enumerate() {
-            list = list.push(self.part_view(part, index == 0, locked));
+            let mut hasher = DefaultHasher::new();
+            (&part.key.name, part.key.on).hash(&mut hasher);
+            list = list.push(
+                hasher.finish(),
+                self.part_view(part, index == 0, locked).appear(),
+            );
         }
         let slots = if on { MIN_SLOTS } else { 1 };
-        for _ in count..slots {
+        for slot in count..slots {
             list = list.push(
+                slot as u64,
                 container(text(t.empty_slot).style(theme::muted))
                     .center_x(Length::Fill)
                     .padding(12)
@@ -418,7 +447,11 @@ impl App {
         };
         let header = row(tabs)
             .push(space().width(Length::Fill))
-            .push(view::secondary(t.open_folder).on_press(crate::Message::OpenFolder(folder)))
+            .push(
+                view::secondary(t.open_folder)
+                    .on_press(crate::Message::OpenFolder(folder))
+                    .block(),
+            )
             .spacing(8)
             .align_y(Center);
 

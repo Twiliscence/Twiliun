@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use iced::widget::{container, image};
 use iced::{ContentFit, Element, Length, Task};
 use image::Handle;
+use twiliun_core::loader::Kind;
 use twiliun_core::modrinth::Modrinth;
 
 use crate::theme::{self, Icon};
@@ -24,6 +25,63 @@ pub fn header<'a>() -> Element<'a, Message> {
 }
 
 /// 鋪滿視窗的主視覺，超出的部分裁掉，不變形
+/// 版本格子的伺服器圖
+pub fn emblem<'a>() -> Element<'a, Message> {
+    image(EMBLEM.clone()).width(48).height(48).into()
+}
+
+/// 原版格子的方塊：自己畫的等角立方體，上面綠色、兩側土色
+pub fn cube<'a>() -> Element<'a, Message> {
+    image(CUBE.clone()).into()
+}
+
+/// 載入器自己的標誌，裁成正方形。來源是各專案的 GitHub
+pub fn loader<'a>(kind: Kind, size: u32) -> Element<'a, Message> {
+    static LOGOS: LazyLock<[Handle; 3]> = LazyLock::new(|| {
+        [
+            include_bytes!("../assets/loaders/fabric.png").as_slice(),
+            include_bytes!("../assets/loaders/neoforge.png").as_slice(),
+            include_bytes!("../assets/loaders/forge.png").as_slice(),
+        ]
+        .map(Handle::from_bytes)
+    });
+    let logo = match kind {
+        Kind::Fabric => &LOGOS[0],
+        Kind::NeoForge => &LOGOS[1],
+        Kind::Forge => &LOGOS[2],
+    };
+    image(logo.clone()).width(size).height(size).into()
+}
+
+static EMBLEM: LazyLock<Handle> =
+    LazyLock::new(|| Handle::from_bytes(include_bytes!("../assets/brand/window.png").as_slice()));
+
+static CUBE: LazyLock<Handle> = LazyLock::new(|| {
+    const SIZE: i32 = 48;
+    let pixels = (0..SIZE * SIZE)
+        .flat_map(|i| cube_pixel(i % SIZE - SIZE / 2, i / SIZE))
+        .collect::<Vec<_>>();
+    Handle::from_rgba(SIZE as u32, SIZE as u32, pixels)
+});
+
+/// x 從中線算起，y 從上緣算起。菱形頂面高 24，側面高 24
+fn cube_pixel(x: i32, y: i32) -> [u8; 4] {
+    let half = x.abs() / 2;
+    if (y - 12).abs() <= 12 - x.abs() / 2 {
+        [0x7c, 0xc2, 0x55, 255]
+    } else if x.abs() < 24 && y > 12 && y <= 47 - half {
+        let grass = y <= 30 - half;
+        match (x < 0, grass) {
+            (true, true) => [0x5e, 0x9c, 0x3f, 255],
+            (false, true) => [0x48, 0x7c, 0x31, 255],
+            (true, false) => [0x9a, 0x6c, 0x47, 255],
+            (false, false) => [0x74, 0x50, 0x35, 255],
+        }
+    } else {
+        [0; 4]
+    }
+}
+
 pub fn background<'a>() -> Element<'a, Message> {
     image(HERO.clone())
         .width(Length::Fill)

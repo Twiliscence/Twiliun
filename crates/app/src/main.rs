@@ -3,10 +3,12 @@
 
 mod account;
 mod browse;
+mod chest;
 mod game;
 mod i18n;
 mod jobs;
 mod logs;
+mod motion;
 mod phone;
 mod pictures;
 mod resources;
@@ -54,6 +56,7 @@ fn main() -> iced::Result {
 enum Screen {
     Home,
     Phone,
+    Chest,
     Browse,
     Logs,
     Settings,
@@ -69,7 +72,7 @@ enum Place {
 }
 
 /// 畫面切換動畫的長度
-const TRANSITION: Duration = Duration::from_millis(180);
+const TRANSITION: Duration = Duration::from_millis(320);
 
 /// 玩家的內容清單。在背景從磁碟讀，畫面只看這份快取
 #[derive(Debug, Clone, Default)]
@@ -126,6 +129,7 @@ struct App {
     game: game::State,
     content: Content,
     phone: phone::State,
+    chest: chest::State,
     browse: browse::State,
     /// 正在背景執行檔案操作
     working: bool,
@@ -160,6 +164,7 @@ enum Message {
     Account(account::Message),
     Game(game::Message),
     Phone(phone::Message),
+    Chest(chest::Message),
     Browse(browse::Message),
     Resources(resources::Message),
 }
@@ -198,6 +203,7 @@ impl App {
             game: game::State::default(),
             content: Content::default(),
             phone: phone::State::default(),
+            chest: chest::State::default(),
             browse: browse::State::default(),
             working: false,
             queued: VecDeque::new(),
@@ -211,7 +217,15 @@ impl App {
         let started = install::data_dir().and_then(|dir| {
             app.settings = settings::load(&dir);
             app.data_dir = dir;
-            instances::twiliscence(&app.data_dir)
+            let server = instances::twiliscence(&app.data_dir)?;
+            // 上次選了別的版本就沿用
+            let chosen = app.settings.instance.as_ref().and_then(|id| {
+                instances::list(&app.data_dir)
+                    .ok()?
+                    .into_iter()
+                    .find(|i| i.id == *id)
+            });
+            Ok(chosen.unwrap_or(server))
         });
         let instance = match started {
             Ok(instance) => instance,
@@ -237,16 +251,22 @@ impl App {
         instances::game_dir(&self.data_dir, &instance.id)
     }
 
-    /// 伺服器目前的遊戲版本
+    /// 伺服器設定檔只管伺服器版本的實例
+    fn server_pack(&self) -> Option<&Pack> {
+        let server = self.instance.as_ref().is_none_or(|i| i.twiliscence);
+        self.pack.as_ref().filter(|_| server)
+    }
+
+    /// 目前要啟動的遊戲版本
     fn version(&self) -> Option<&str> {
-        match &self.pack {
+        match self.server_pack() {
             Some(pack) => Some(&pack.minecraft),
             None => self.instance.as_ref().map(|i| i.version.as_str()),
         }
     }
 
     fn loader(&self) -> Option<loader::Kind> {
-        match &self.pack {
+        match self.server_pack() {
             Some(pack) => pack.loader.as_ref(),
             None => self.instance.as_ref().and_then(|i| i.loader.as_ref()),
         }
@@ -262,7 +282,9 @@ impl App {
     }
 
     fn fetch_pack(&self) -> Task<Message> {
-        let Ok(game_dir) = self.game_dir() else {
+        let Ok(game_dir) = instances::twiliscence(&self.data_dir)
+            .and_then(|i| instances::game_dir(&self.data_dir, &i.id))
+        else {
             return Task::none();
         };
         let data_dir = self.data_dir.clone();
@@ -448,6 +470,7 @@ impl App {
                 let next = match screen {
                     Screen::Logs => self.open_logs(),
                     Screen::Browse => self.search_if_empty(),
+                    Screen::Chest => self.open_chest(),
                     Screen::Home | Screen::Settings => self.measure_disk(),
                     _ => Task::none(),
                 };
@@ -501,7 +524,9 @@ impl App {
                 self.error = opened.err().map(|e| (Place::Content, e));
             }
             Message::FileDropped(path) => return self.dropped(path),
-            Message::MouseReleased => return self.drag_end(),
+            Message::MouseReleased => {
+                return Task::batch([self.drag_end(), self.chest_release()]);
+            }
             Message::ContentLoaded(request, content) => {
                 if request == self.content_request {
                     self.set_content(*content);
@@ -530,6 +555,7 @@ impl App {
             Message::Account(message) => return self.update_account(message),
             Message::Game(message) => return self.update_game(message),
             Message::Phone(message) => return self.update_phone(message),
+            Message::Chest(message) => return self.update_chest(message),
             Message::Browse(message) => return self.update_browse(message),
         }
         Task::none()
@@ -555,6 +581,7 @@ impl App {
             } else {
                 Subscription::none()
             },
+            self.spin_ticks(),
         ])
     }
 }

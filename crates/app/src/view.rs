@@ -2,15 +2,15 @@
 
 use iced::widget::{
     Button, button, column, container, pick_list, progress_bar, row, scrollable, space, stack,
-    text, tooltip,
+    text, text_input, tooltip,
 };
 use iced::{Center, Element, Length};
-use twiliun_core::loader::Kind;
 use twiliun_core::settings::{LanguageChoice, ThemeChoice};
 
 use crate::browse::Choice;
 use crate::game::{self, Restart, Stage};
 use crate::i18n::Strings;
+use crate::motion::Motion;
 use crate::theme::{self, Icon};
 use crate::{App, Message, Place, Screen, account, logs, pictures};
 
@@ -50,7 +50,7 @@ pub fn tab<'a>(
         .padding([6, 12])
         .style(theme::list_item(selected))
         .on_press(message)
-        .into()
+        .block()
 }
 
 fn notice<'a>(
@@ -69,7 +69,7 @@ fn notice<'a>(
     .padding(8)
     .max_width(800)
     .style(style)
-    .into()
+    .appear()
 }
 
 pub fn error_box(message: &str) -> Element<'_, Message> {
@@ -83,7 +83,7 @@ pub fn warning(message: &str) -> Element<'_, Message> {
 /// 這台電腦用不了的限制，顯示停用的控制項和原因
 pub fn unsupported<'a>(label: &'a str, reason: &'a str) -> Element<'a, Message> {
     column![
-        secondary(label).width(300),
+        secondary(label).width(300).block(),
         text(reason).style(theme::muted)
     ]
     .spacing(8)
@@ -107,7 +107,7 @@ pub fn empty<'a>(
         column![
             theme::icon(icon, 48.0, theme::ink_accent),
             text(sentence),
-            secondary(action).on_press(message),
+            secondary(action).on_press(message).block(),
         ]
         .spacing(16)
         .align_x(Center),
@@ -130,7 +130,11 @@ impl App {
         if !self.game.running() || self.pending.is_empty() {
             return None;
         }
-        let cancel = || secondary(t.cancel).on_press(Message::Game(game::Message::Cancel));
+        let cancel = || {
+            secondary(t.cancel)
+                .on_press(Message::Game(game::Message::Cancel))
+                .block()
+        };
         Some(match self.game.restart {
             Restart::No => row![
                 text(t.pending).width(Length::Fill),
@@ -140,7 +144,8 @@ impl App {
                     .on_press_maybe(
                         matches!(self.game.stage, Stage::Running { pid: Some(_) })
                             .then_some(Message::Game(game::Message::Restart))
-                    ),
+                    )
+                    .block(),
             ]
             .spacing(12)
             .align_y(Center)
@@ -161,7 +166,11 @@ impl App {
     /// 主視覺上只放狀態，動作都在底部的操作列
     fn home_view(&self) -> Element<'_, Message> {
         let t = self.t();
-        let cancel = || secondary(t.cancel).on_press(Message::Game(game::Message::Cancel));
+        let cancel = || {
+            secondary(t.cancel)
+                .on_press(Message::Game(game::Message::Cancel))
+                .block()
+        };
         let line = |label: String| container(text(label)).padding([8, 16]).style(theme::bar);
         let mut status = column![].spacing(12).width(Length::Fill).align_x(Center);
         match &self.game.stage {
@@ -220,12 +229,8 @@ impl App {
             versions = versions.push(labeled(Icon::Block, version));
         }
         if let Some(loader) = self.loader() {
-            let icon = match loader {
-                Kind::Fabric => Icon::Fabric,
-                Kind::Forge => Icon::Forge,
-                Kind::NeoForge => Icon::NeoForge,
-            };
-            versions = versions.push(labeled(icon, loader.to_string()));
+            let name = row![pictures::loader(loader, 24), text(loader.to_string())];
+            versions = versions.push(name.spacing(8).align_y(Center));
         }
         let server = column![text(self.server()), versions]
             .spacing(8)
@@ -234,8 +239,9 @@ impl App {
         let entry = |icon, label, screen| {
             button(labeled(icon, label))
                 .padding([12, 16])
-                .style(theme::ghost_button)
+                .style(theme::secondary_button)
                 .on_press(Message::Open(screen))
+                .block()
         };
 
         let signed_in = self.account.current.is_some();
@@ -271,11 +277,13 @@ impl App {
         )
         .padding([16, 32])
         .style(theme::launch_button)
-        .on_press_maybe(message);
+        .on_press_maybe(message)
+        .block();
 
         container(
             row![
                 server,
+                entry(Icon::Stack, t.chest, Screen::Chest),
                 entry(Icon::Phone, t.phone, Screen::Phone),
                 entry(Icon::Search, t.browse, Screen::Browse),
                 main,
@@ -318,7 +326,7 @@ impl App {
                 .width(Length::Fill)
                 .style(theme::list_item(started == *shown))
                 .on_press(Message::Game(game::Message::ViewLog(started)))
-                .into()
+                .smooth()
         });
         // 執行中的那一次直接顯示記憶體裡最新的內容
         let lines = if self.game.running() && self.game.started == Some(*shown) {
@@ -326,12 +334,28 @@ impl App {
         } else {
             saved
         };
+        // 不分大小寫
+        let search = self.game.search.to_lowercase();
+        let found: Vec<&String> = lines
+            .iter()
+            .filter(|line| search.is_empty() || line.to_lowercase().contains(&search))
+            .collect();
+        let count = (!search.is_empty()).then(|| (t.log_matches)(found.len()));
         let lines = column(
-            lines
-                .iter()
+            found
+                .into_iter()
                 .map(|line| text(line).size(theme::TEXT_SMALL).into()),
         );
-        row![
+        let search_row = row![
+            text_input(t.log_search, &self.game.search)
+                .on_input(|v| Message::Game(game::Message::SearchLog(v)))
+                .style(theme::input)
+                .width(Length::Fill),
+        ]
+        .push(count.map(|c| text(c).style(theme::muted)))
+        .spacing(12)
+        .align_y(Center);
+        let body = row![
             scrollable(column(runs).spacing(4))
                 .spacing(4)
                 .style(theme::scroll)
@@ -346,8 +370,8 @@ impl App {
             .padding(12)
             .style(theme::well),
         ]
-        .spacing(16)
-        .into()
+        .spacing(16);
+        column![search_row, body].spacing(12).into()
     }
 
     fn settings_view(&self) -> Element<'_, Message> {
@@ -369,7 +393,8 @@ impl App {
         )
         .width(300)
         .style(theme::dropdown)
-        .menu_style(theme::dropdown_menu);
+        .menu_style(theme::dropdown_menu)
+        .block();
 
         let theme_choice = |choice| {
             let label = match choice {
@@ -388,7 +413,8 @@ impl App {
         )
         .width(300)
         .style(theme::dropdown)
-        .menu_style(theme::dropdown_menu);
+        .menu_style(theme::dropdown_menu)
+        .block();
 
         let language_choice = |choice| {
             let label = match choice {
@@ -411,20 +437,21 @@ impl App {
         )
         .width(300)
         .style(theme::dropdown)
-        .menu_style(theme::dropdown_menu);
+        .menu_style(theme::dropdown_menu)
+        .block();
 
         let mut content = column![
-            line(t.memory, memory_list.into()),
+            line(t.memory, memory_list),
             line(t.memory_limit, self.memory_limit_row()),
             line(t.cpu_limit, self.cpu_limit_row()),
             line(t.disk_limit, self.disk_limit_row()),
-            line(t.theme, theme_list.into()),
-            line(t.language, language_list.into()),
+            line(t.theme, theme_list),
+            line(t.language, language_list),
             line(
                 t.data_folder,
                 secondary(t.open_folder)
                     .on_press(Message::OpenDataFolder)
-                    .into()
+                    .block()
             ),
         ]
         .spacing(16);
@@ -446,12 +473,17 @@ impl App {
         let title = match self.screen {
             Screen::Home => "Twiliun",
             Screen::Phone => t.phone,
+            Screen::Chest => t.chest,
             Screen::Browse => t.browse,
             Screen::Logs => t.logs,
             Screen::Settings => t.settings,
         };
         if self.screen != Screen::Home {
-            header = header.push(secondary(t.back).on_press(Message::Open(Screen::Home)));
+            header = header.push(
+                secondary(t.back)
+                    .on_press(Message::Open(Screen::Home))
+                    .block(),
+            );
         }
         if self.screen == Screen::Home {
             header = header.push(pictures::header());
@@ -466,8 +498,9 @@ impl App {
             ] {
                 header = header.push(
                     button(labeled(icon, label))
-                        .style(theme::ghost_button)
-                        .on_press(Message::Open(screen)),
+                        .style(theme::secondary_button)
+                        .on_press(Message::Open(screen))
+                        .block(),
                 );
             }
         }
@@ -489,7 +522,7 @@ impl App {
         });
         let moved = container(body)
             .padding(iced::Padding {
-                top: (16.0 * left).round(),
+                top: (32.0 * left).round(),
                 ..iced::Padding::ZERO
             })
             .width(Length::Fill)
@@ -515,13 +548,12 @@ impl App {
         let body = match self.screen {
             Screen::Home => self.home_view(),
             Screen::Phone => self.phone_view(),
+            Screen::Chest => self.chest_view(),
             Screen::Browse => self.browse_view(),
             Screen::Logs => self.logs_view(),
             Screen::Settings => self.settings_view(),
         };
         let home = self.screen == Screen::Home;
-        // 主頁整個畫面一起轉場，底圖上才不會出現一塊色塊
-        let body = if home { body } else { self.enter(body) };
         let layout = column![self.header_view(), body]
             .spacing(20)
             .padding(24)
@@ -535,11 +567,15 @@ impl App {
             let art = stack![pictures::background(), scrim, layout];
             stack![self.enter(art.into())]
         } else {
-            stack![layout]
+            stack![self.enter(layout.into())]
         };
         if self.account.menu_open() {
             layers = layers.push(self.account_menu());
         }
-        page(Element::from(layers)).into()
+        if home {
+            page(Element::from(layers)).into()
+        } else {
+            layers.into()
+        }
     }
 }

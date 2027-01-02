@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use iced::Subscription;
+use iced::time::{Duration, Instant};
 use iced::widget::{
     button, column, container, mouse_area, opaque, qr_code, row, rule, scrollable, space, text,
 };
@@ -10,6 +12,7 @@ use twiliun_core::accounts::{self, Accounts};
 use twiliun_core::auth::{self, Account, DeviceCode};
 use twiliun_core::avatar;
 
+use crate::motion::Motion;
 use crate::{App, Place, theme, view};
 
 /// 保存的登入最近一次檢查的結果，沒檢查過的帳號沒有紀錄
@@ -26,6 +29,8 @@ pub struct State {
     status: HashMap<String, Status>,
     /// 正在還原的帳號
     checking: Option<String>,
+    /// 正在轉的重新整理圖示：帳號、開始時間、轉到第幾格
+    spin: Option<(String, Instant, u8)>,
     list: Accounts,
     pub current: Option<Account>,
     // 換下一個帳號時丟掉 Handle，前一次的還原跟著中止
@@ -84,7 +89,11 @@ pub enum Message {
     Remove(String),
     Removed(Result<(), String>),
     Face(String, Option<Vec<u8>>),
+    Spin,
 }
+
+const SPIN_STEP: Duration = Duration::from_millis(100);
+const SPIN_MIN: Duration = Duration::from_millis(800);
 
 fn wrap(message: Message) -> crate::Message {
     crate::Message::Account(message)
@@ -123,6 +132,11 @@ impl App {
 
     fn restore(&mut self, uuid: Option<String>) -> Task<crate::Message> {
         self.account.checking = uuid.clone().or_else(|| self.account.list.selected.clone());
+        self.account.spin = self
+            .account
+            .checking
+            .clone()
+            .map(|uuid| (uuid, Instant::now(), 0));
         let restore = auth::restore_login(self.data_dir.clone(), uuid);
         let (task, handle) = Task::perform(restore, |r| wrap(Message::Restored(r))).abortable();
         self.account.restoring = Some(handle.abort_on_drop());
@@ -131,6 +145,16 @@ impl App {
 
     pub fn update_account(&mut self, message: Message) -> Task<crate::Message> {
         match message {
+            Message::Spin => {
+                if let Some((uuid, started, turn)) = &mut self.account.spin {
+                    *turn = (*turn + 1) % 4;
+                    // 檢查很快結束時也至少轉滿兩圈
+                    if self.account.checking.as_ref() != Some(uuid) && started.elapsed() >= SPIN_MIN
+                    {
+                        self.account.spin = None;
+                    }
+                }
+            }
             Message::ToggleMenu => {
                 self.account.menu = !self.account.menu;
                 self.account.confirm_remove = None;
@@ -351,11 +375,26 @@ impl App {
         view::tip(dot, label)
     }
 
+    /// 有圖示在轉時才定時更新畫面
+    pub fn spin_ticks(&self) -> Subscription<crate::Message> {
+        match self.account.spin {
+            Some(_) => iced::time::every(SPIN_STEP).map(|_| wrap(Message::Spin)),
+            None => Subscription::none(),
+        }
+    }
+
     fn reload_button<'a>(&'a self, uuid: &str) -> Element<'a, crate::Message> {
+        let turn = match &self.account.spin {
+            Some((spinning, _, turn)) if spinning == uuid => *turn,
+            _ => 0,
+        };
         view::tip(
-            view::icon_button(theme::Icon::Reload).on_press_maybe(
-                (!self.account.restoring()).then(|| wrap(Message::Refresh(uuid.to_owned()))),
-            ),
+            view::secondary(theme::spinning(theme::Icon::Reload, 24.0, theme::ink, turn))
+                .padding(8)
+                .on_press_maybe(
+                    (!self.account.restoring()).then(|| wrap(Message::Refresh(uuid.to_owned()))),
+                )
+                .block(),
             self.t().refresh,
         )
     }
@@ -383,7 +422,8 @@ impl App {
                 .spacing(8)
                 .align_y(Center),
         )
-        .on_press(wrap(Message::ToggleMenu));
+        .on_press(wrap(Message::ToggleMenu))
+        .block();
         row![uuid.map(|u| self.status_dot(u))]
             .push(menu)
             .push(uuid.map(|u| self.reload_button(u)))
@@ -404,8 +444,11 @@ impl App {
                     row![
                         button(t.remove)
                             .style(theme::danger_button)
-                            .on_press(wrap(Message::Remove(uuid.clone()))),
-                        view::secondary(t.keep).on_press(wrap(Message::KeepAccount)),
+                            .on_press(wrap(Message::Remove(uuid.clone())))
+                            .block(),
+                        view::secondary(t.keep)
+                            .on_press(wrap(Message::KeepAccount))
+                            .block(),
                     ]
                     .spacing(8),
                 ]
@@ -422,11 +465,13 @@ impl App {
                     )
                     .width(Length::Fill)
                     .style(theme::list_item(selected))
-                    .on_press(wrap(Message::Switch(uuid.clone()))),
+                    .on_press(wrap(Message::Switch(uuid.clone())))
+                    .smooth(),
                     self.reload_button(uuid),
                     view::tip(
                         view::icon_button(theme::Icon::Trash)
-                            .on_press(wrap(Message::AskRemove(uuid.clone()))),
+                            .on_press(wrap(Message::AskRemove(uuid.clone())))
+                            .block(),
                         t.remove,
                     ),
                 ]
@@ -446,9 +491,14 @@ impl App {
                 .align_y(Center),
             )
             .width(Length::Fill)
-            .on_press(wrap(Message::Add)),
+            .on_press(wrap(Message::Add))
+            .block(),
         );
-        let panel = container(list).padding(12).width(420).style(theme::slot);
+        let panel = container(list)
+            .padding(12)
+            .width(420)
+            .style(theme::slot)
+            .appear();
         opaque(
             mouse_area(
                 container(opaque(panel))
@@ -481,7 +531,8 @@ impl App {
                 .padding(12)
                 .width(Length::Fill)
                 .style(theme::primary_button)
-                .on_press(wrap(Message::BrowserLogin)),
+                .on_press(wrap(Message::BrowserLogin))
+                .block(),
             row![
                 rule::horizontal(1).style(theme::divider),
                 text(t.or),
@@ -506,7 +557,9 @@ impl App {
                         text(&code.user_code)
                             .size(theme::TEXT_HERO)
                             .font(Font::MONOSPACE),
-                        view::secondary(t.copy).on_press(wrap(Message::CopyCode)),
+                        view::secondary(t.copy)
+                            .on_press(wrap(Message::CopyCode))
+                            .block(),
                     ]
                     .spacing(12)
                     .align_y(Center),
@@ -514,7 +567,8 @@ impl App {
                 .push(
                     button(text(&code.verification_uri))
                         .style(theme::link_button)
-                        .on_press(wrap(Message::OpenLink)),
+                        .on_press(wrap(Message::OpenLink))
+                        .smooth(),
                 )
                 .push(text(t.device_hint).style(theme::muted));
         } else if adding.error.is_none() {
@@ -524,7 +578,11 @@ impl App {
             content = content.push(view::error_box(error));
         }
         content = content
-            .push(view::secondary(t.cancel).on_press(wrap(Message::CancelAdd)))
+            .push(
+                view::secondary(t.cancel)
+                    .on_press(wrap(Message::CancelAdd))
+                    .block(),
+            )
             .push(space().height(8));
 
         Some(

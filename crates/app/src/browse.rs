@@ -12,6 +12,7 @@ use twiliun_core::modrinth::{
 };
 
 use crate::jobs::{ImportKind, Job};
+use crate::motion::Motion;
 use crate::pictures::Size;
 use crate::theme::{self, Icon};
 use crate::{App, Place, view};
@@ -504,7 +505,7 @@ impl App {
         .placeholder(t.pick_world)
         .style(theme::dropdown)
         .menu_style(theme::dropdown_menu)
-        .into()
+        .block()
     }
 
     pub fn browse_view(&self) -> Element<'_, crate::Message> {
@@ -579,7 +580,9 @@ impl App {
                 .on_submit(wrap(Message::Search))
                 .padding(8)
                 .style(theme::input),
-            view::secondary(t.search).on_press(wrap(Message::Search)),
+            view::secondary(t.search)
+                .on_press(wrap(Message::Search))
+                .block(),
         ]
         .spacing(8);
 
@@ -588,7 +591,9 @@ impl App {
             Results::Loading => view::center_note(t.searching),
             Results::Failed(error) => column![
                 view::error_box(error),
-                view::secondary(t.retry).on_press(wrap(Message::Page(self.browse.offset))),
+                view::secondary(t.retry)
+                    .on_press(wrap(Message::Page(self.browse.offset)))
+                    .block(),
             ]
             .spacing(12)
             .height(Length::Fill)
@@ -623,28 +628,30 @@ impl App {
                     .padding(8)
                     .style(theme::list_item(false))
                     .on_press(wrap(Message::Open(Box::new(hit.clone()))))
-                    .into()
+                    .smooth()
                 });
                 let pages = page.total_hits.div_ceil(PAGE).max(1);
                 let next = page.offset + PAGE;
                 let pager = row![
-                    view::secondary(t.previous).on_press_maybe(
-                        (page.offset > 0)
-                            .then(|| wrap(Message::Page(page.offset.saturating_sub(PAGE))))
-                    ),
+                    view::secondary(t.previous)
+                        .on_press_maybe(
+                            (page.offset > 0)
+                                .then(|| wrap(Message::Page(page.offset.saturating_sub(PAGE))))
+                        )
+                        .block(),
                     if self.browse.searching {
                         text(t.searching).style(theme::muted)
                     } else {
                         text((t.page)(page.offset / PAGE + 1, pages)).style(theme::muted)
                     },
-                    view::secondary(t.next).on_press_maybe(
-                        (next < page.total_hits).then(|| wrap(Message::Page(next)))
-                    ),
+                    view::secondary(t.next)
+                        .on_press_maybe((next < page.total_hits).then(|| wrap(Message::Page(next))))
+                        .block(),
                 ]
                 .spacing(12)
                 .align_y(Center);
                 column![
-                    scrollable(column(hits).spacing(4))
+                    scrollable(column(hits).spacing(4).appear())
                         .spacing(4)
                         .style(theme::scroll)
                         .height(Length::Fill),
@@ -764,8 +771,11 @@ impl App {
             button(label)
                 .padding([8, 24])
                 .style(theme::primary_button)
-                .on_press_maybe(can_install.then(|| wrap(Message::Install))),
-            view::secondary(t.back).on_press(wrap(Message::Close)),
+                .on_press_maybe(can_install.then(|| wrap(Message::Install)))
+                .block(),
+            view::secondary(t.back)
+                .on_press(wrap(Message::Close))
+                .block(),
         ]
         .spacing(12)
         .align_y(Center);
@@ -815,9 +825,14 @@ impl App {
                     .push(
                         button(t.remove)
                             .style(theme::danger_button)
-                            .on_press(wrap(Message::Remove(entry.clone()))),
+                            .on_press(wrap(Message::Remove(entry.clone())))
+                            .block(),
                     )
-                    .push(view::secondary(t.keep).on_press(wrap(Message::Keep)));
+                    .push(
+                        view::secondary(t.keep)
+                            .on_press(wrap(Message::Keep))
+                            .block(),
+                    );
             } else {
                 let toggle = if shader {
                     Message::Shader((!entry.enabled).then(|| entry.file.clone()))
@@ -826,12 +841,14 @@ impl App {
                 };
                 line = line.push(
                     view::secondary(if entry.enabled { t.disable } else { t.enable })
-                        .on_press_maybe(free.then(|| wrap(toggle))),
+                        .on_press_maybe(free.then(|| wrap(toggle)))
+                        .block(),
                 );
                 if !shader {
                     line = line.push(view::tip(
                         view::icon_button(Icon::Trash)
-                            .on_press_maybe(free.then(|| wrap(Message::AskRemove(entry.clone())))),
+                            .on_press_maybe(free.then(|| wrap(Message::AskRemove(entry.clone()))))
+                            .block(),
                         t.remove,
                     ));
                 }

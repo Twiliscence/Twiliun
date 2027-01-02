@@ -29,6 +29,8 @@ pub enum LanguageChoice {
 pub struct Settings {
     pub theme: ThemeChoice,
     pub language: LanguageChoice,
+    /// 不是伺服器版本時，選用的實例資料夾
+    pub instance: Option<String>,
 }
 
 /// 沒有設定檔或內容無法解讀時用預設值
