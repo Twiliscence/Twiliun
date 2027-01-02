@@ -53,6 +53,60 @@ pub fn loader<'a>(kind: Kind, size: u32) -> Element<'a, Message> {
     image(logo.clone()).width(size).height(size).into()
 }
 
+/// 紫水晶方塊，16×16 的紋理自己產生。`lit` 是裝了東西
+pub fn block<'a>(lit: bool, size: f32) -> Element<'a, Message> {
+    static LIT: LazyLock<Handle> = LazyLock::new(|| amethyst(100));
+    static DIM: LazyLock<Handle> = LazyLock::new(|| amethyst(42));
+    let handle = if lit { &LIT } else { &DIM };
+    image((**handle).clone())
+        .filter_method(image::FilterMethod::Nearest)
+        .width(size)
+        .height(size)
+        .into()
+}
+
+/// 幾個切面中心把方塊分區，每區一個紫色，邊緣上亮下暗
+fn amethyst(percent: u32) -> Handle {
+    const SEEDS: [(i32, i32, [u32; 3]); 9] = [
+        (3, 2, [166, 120, 226]),
+        (11, 1, [132, 88, 196]),
+        (7, 6, [190, 150, 242]),
+        (14, 7, [110, 70, 170]),
+        (1, 9, [122, 80, 186]),
+        (10, 11, [150, 104, 214]),
+        (4, 13, [98, 60, 156]),
+        (14, 14, [134, 90, 198]),
+        (7, 10, [176, 132, 232]),
+    ];
+    let nearest = |x: i32, y: i32| {
+        SEEDS
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| (x - s.0).abs() * 2 + (y - s.1).abs() * 3)
+            .map_or((0, [0; 3]), |(i, s)| (i, s.2))
+    };
+    let pixels = (0..256)
+        .flat_map(|i| {
+            let (x, y) = (i % 16, i / 16);
+            let (cell, rgb) = nearest(x, y);
+            let light = if y == 0 || x == 0 {
+                135
+            } else if y == 15 || x == 15 {
+                55
+            } else if nearest(x, y - 1).0 != cell {
+                128
+            } else if nearest(x, y + 1).0 != cell {
+                78
+            } else {
+                100
+            };
+            let [r, g, b] = rgb.map(|v| (v * light * percent / 10_000).min(255) as u8);
+            [r, g, b, 255]
+        })
+        .collect::<Vec<_>>();
+    Handle::from_rgba(16, 16, pixels)
+}
+
 static EMBLEM: LazyLock<Handle> =
     LazyLock::new(|| Handle::from_bytes(include_bytes!("../assets/brand/window.png").as_slice()));
 

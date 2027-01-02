@@ -425,20 +425,6 @@ pub fn muted(theme: &Theme) -> text::Style {
     }
 }
 
-/// 模組手機的機身
-pub fn phone(theme: &Theme) -> container::Style {
-    let c = colors(theme);
-    container::Style {
-        border: Border {
-            width: 6.0,
-            radius: 0.0.into(),
-            ..border(c.edge)
-        },
-        shadow: drop_shadow(6.0),
-        ..boxed(c.panel, c.edge)
-    }
-}
-
 /// 機身和零件架上的空插槽
 pub fn slot(theme: &Theme) -> container::Style {
     let c = colors(theme);
@@ -457,42 +443,28 @@ pub fn drop_zone(over: bool) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PartState {
-    Idle,
-    Dragging,
-    /// 伺服器必要模組，不能拆
-    Locked,
-}
-
-/// 模組、資源包、世界的零件卡片
-pub fn part_card(state: PartState) -> impl Fn(&Theme) -> container::Style {
+pub fn socket(lit: bool) -> impl Fn(&Theme) -> container::Style {
     move |theme| {
         let c = colors(theme);
-        let (base, edge, label, depth) = match state {
-            PartState::Idle => (bevel(c.button, false), c.frame, theme.palette().text, 2.0),
-            PartState::Dragging => (c.selected.into(), c.accent, theme.palette().text, 8.0),
-            PartState::Locked => (c.disabled.into(), c.frame, c.disabled_text, 0.0),
-        };
-        container::Style {
-            text_color: Some(label),
-            background: Some(base),
-            border: border(edge),
-            shadow: drop_shadow(depth),
-            ..container::Style::default()
+        // 裝上的是實心紫框，空的只有底色，虛線由 `motion` 畫
+        let mut style = boxed(c.panel, Color::from_rgb8(0xc2, 0x9b, 0xff));
+        if !lit {
+            style.border.width = 0.0;
         }
+        style
     }
 }
 
-/// 配置頁的一格。外框由 `motion` 畫，這裡只管底色
-pub fn item_slot(lit: bool) -> impl Fn(&Theme) -> container::Style {
-    move |theme| {
-        let c = colors(theme);
-        container::Style {
-            background: lit.then(|| c.selected.into()),
-            ..container::Style::default()
-        }
-    }
+/// 拖曳中游標停在可以放的格子上
+pub fn socket_target(_theme: &Theme) -> container::Style {
+    let mut style = boxed(Color::TRANSPARENT, Color::WHITE);
+    style.border.width = 3.0;
+    style
+}
+
+/// 空格子上的提示圖示
+pub fn ink_faint(_theme: &Theme) -> Color {
+    Color::from_rgba(1.0, 1.0, 1.0, 0.28)
 }
 
 /// 圖示顏色。文字色、填色按鈕上的顏色、強調色、危險色。
@@ -528,7 +500,6 @@ pub enum Icon {
     Alert,
     Log,
     Lock,
-    Phone,
     Search,
     Gear,
     Picture,
@@ -540,7 +511,7 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 16] = [
         Self::Block,
         Self::User,
         Self::Plus,
@@ -550,7 +521,6 @@ impl Icon {
         Self::Alert,
         Self::Log,
         Self::Lock,
-        Self::Phone,
         Self::Search,
         Self::Gear,
         Self::Picture,
@@ -598,10 +568,6 @@ impl Icon {
             Self::Lock => [
                 "..####..", ".##..##.", ".#....#.", "########", "###..###", "###..###", "########",
                 "########",
-            ],
-            Self::Phone => [
-                "..####..", "..#++#..", "..#++#..", "..#++#..", "..#++#..", "..####..", "..#..#..",
-                "..####..",
             ],
             Self::Search => [
                 ".####...", "#....#..", "#....#..", "#....#..", ".####...", "....##..", ".....##.",

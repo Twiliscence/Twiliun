@@ -284,7 +284,6 @@ impl App {
             row![
                 server,
                 entry(Icon::Stack, t.chest, Screen::Chest),
-                entry(Icon::Phone, t.phone, Screen::Phone),
                 entry(Icon::Search, t.browse, Screen::Browse),
                 main,
             ]
@@ -472,7 +471,6 @@ impl App {
         let mut header = row![].spacing(12).align_y(Center);
         let title = match self.screen {
             Screen::Home => "Twiliun",
-            Screen::Phone => t.phone,
             Screen::Chest => t.chest,
             Screen::Browse => t.browse,
             Screen::Logs => t.logs,
@@ -547,7 +545,6 @@ impl App {
         }
         let body = match self.screen {
             Screen::Home => self.home_view(),
-            Screen::Phone => self.phone_view(),
             Screen::Chest => self.chest_view(),
             Screen::Browse => self.browse_view(),
             Screen::Logs => self.logs_view(),
@@ -571,6 +568,9 @@ impl App {
         };
         if self.account.menu_open() {
             layers = layers.push(self.account_menu());
+        }
+        if let Some(ghost) = self.drag_ghost() {
+            layers = layers.push(ghost);
         }
         if home {
             page(Element::from(layers)).into()

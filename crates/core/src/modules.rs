@@ -7,6 +7,24 @@ use crate::content::replace_file;
 
 const FILE: &str = "modules.json";
 
+/// 零件放在水晶的第幾格，鍵是「種類/檔名」
+pub type Sockets = BTreeMap<String, usize>;
+
+const SOCKETS: &str = "sockets.json";
+
+/// 只是版面位置，讀不到就照順序排
+pub fn load_sockets(game_dir: &Path) -> Sockets {
+    std::fs::read(game_dir.join(SOCKETS))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_sockets(game_dir: &Path, sockets: &Sockets) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(sockets).map_err(|e| e.to_string())?;
+    replace_file(&game_dir.join(SOCKETS), &json).map_err(|e| format!("無法儲存版面：{e}"))
+}
+
 /// 名稱對應模組檔名
 pub type Modules = BTreeMap<String, BTreeSet<String>>;
 
@@ -37,6 +55,9 @@ mod tests {
         let modules = Modules::from([("QOL".to_owned(), BTreeSet::from(["a.jar".to_owned()]))]);
         save(&dir, &modules).unwrap();
         let loaded = load(&dir);
+        let sockets = Sockets::from([("mod/a.jar".to_owned(), 4)]);
+        save_sockets(&dir, &sockets).unwrap();
+        assert_eq!(load_sockets(&dir), sockets);
         std::fs::write(dir.join(FILE), "壞掉").unwrap();
         let broken = load(&dir);
         std::fs::remove_dir_all(&dir).unwrap();

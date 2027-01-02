@@ -2,6 +2,7 @@
 //! 找命令列帶有 `--gameDir <這個遊戲資料夾>` 的程序。
 
 use std::path::Path;
+#[cfg(not(target_os = "linux"))]
 use std::process::Command;
 
 fn normalize(text: &str) -> String {

@@ -55,7 +55,6 @@ fn main() -> iced::Result {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Home,
-    Phone,
     Chest,
     Browse,
     Logs,
@@ -389,7 +388,7 @@ impl App {
         };
         // 拖進來之後切到看得到結果的畫面
         if self.screen != Screen::Browse {
-            self.screen = Screen::Phone;
+            self.screen = Screen::Chest;
             match &kind {
                 Ok(ImportKind::Mod) => self.phone.tab = phone::Tab::Mods,
                 Ok(ImportKind::ResourcePack) => self.phone.tab = phone::Tab::ResourcePacks,
@@ -410,7 +409,7 @@ impl App {
     fn zip_kind(&self) -> Option<ImportKind> {
         use twiliun_core::modrinth::ProjectKind;
         match self.screen {
-            Screen::Phone if self.phone.tab == phone::Tab::ResourcePacks => {
+            Screen::Chest if self.phone.tab == phone::Tab::ResourcePacks => {
                 Some(ImportKind::ResourcePack)
             }
             Screen::Browse => match self.browse.kind {
@@ -464,7 +463,6 @@ impl App {
                 self.screen = screen;
                 self.error = None;
                 self.account.close_menu();
-                self.phone.reset();
                 self.animate();
                 let reload = self.reload();
                 let next = match screen {
@@ -472,7 +470,6 @@ impl App {
                     Screen::Browse => self.search_if_empty(),
                     Screen::Chest => self.open_chest(),
                     Screen::Home | Screen::Settings => self.measure_disk(),
-                    _ => Task::none(),
                 };
                 return Task::batch([reload, next]);
             }
@@ -525,7 +522,7 @@ impl App {
             }
             Message::FileDropped(path) => return self.dropped(path),
             Message::MouseReleased => {
-                return Task::batch([self.drag_end(), self.chest_release()]);
+                return self.chest_release();
             }
             Message::ContentLoaded(request, content) => {
                 if request == self.content_request {
@@ -582,6 +579,7 @@ impl App {
                 Subscription::none()
             },
             self.spin_ticks(),
+            self.drag_cursor(),
         ])
     }
 }

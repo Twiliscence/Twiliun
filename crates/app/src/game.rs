@@ -436,7 +436,7 @@ impl App {
         self.game.restart = Restart::No;
         // 套用失敗時停下來，讓玩家看錯誤
         if matches!(self.error, Some((Place::Content, _))) {
-            self.screen = crate::Screen::Phone;
+            self.screen = crate::Screen::Chest;
             return Task::none();
         }
         self.play()
